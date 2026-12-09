@@ -96,6 +96,7 @@ export interface ProcessEntry {
   exe: string | null;
   run_time_secs: number;
   status: string;
+  frozen: boolean;
 }
 
 export interface AppGroup {
@@ -105,6 +106,8 @@ export interface AppGroup {
   category: ProcessCategory;
   main_pid: number;
   process_count: number;
+  frozen_count: number;
+  is_frozen: boolean;
   cpu_percent: number;
   cpu_normalized: number;
   memory_bytes: number;
@@ -386,5 +389,127 @@ export interface StartupScanResult {
   items: StartupItem[];
   orphan_count: number;
   running_count: number;
+  elapsed_ms: number;
+}
+
+export interface SleepBlocker {
+  pid: number;
+  process_name: string;
+  assertion_type: string;
+  reason: string;
+  duration_text: string;
+  duration_secs: number;
+  blocks_sleep: boolean;
+  is_system: boolean;
+}
+
+export interface WakeEvent {
+  timestamp: string;
+  kind: "dark_wake" | "wake" | "sleep" | string;
+  reason_raw: string;
+  reason_label: string;
+  power_source: string;
+  charge_percent: number | null;
+  duration_secs: number | null;
+}
+
+export interface WakeCulprit {
+  label: string;
+  count: number;
+}
+
+export interface SleepAuditReport {
+  blockers: SleepBlocker[];
+  active_sleep_blocker_count: number;
+  recent_events: WakeEvent[];
+  dark_wake_count: number;
+  full_wake_count: number;
+  last_cycle_dark_wakes: number | null;
+  top_culprits: WakeCulprit[];
+  elapsed_ms: number;
+}
+
+export type XrayCategory =
+  | "snapshot"
+  | "im_container"
+  | "dev_vm"
+  | "backup_system"
+  | "container_bloat";
+
+export interface ApfsSnapshotItem {
+  name: string;
+  uuid: string | null;
+  kind: "time_machine" | "os_update" | "other" | string;
+  date_tag: string | null;
+  purgeable: boolean;
+  deletable: boolean;
+  note: string | null;
+}
+
+export interface XrayCulprit {
+  id: string;
+  name: string;
+  category: XrayCategory;
+  path: string;
+  size_bytes: number;
+  file_count: number;
+  explanation: string;
+  action_hint: string;
+  can_trash: boolean;
+}
+
+export interface SystemDataXrayResult {
+  snapshots: ApfsSnapshotItem[];
+  tm_snapshot_count: number;
+  os_snapshot_count: number;
+  items: XrayCulprit[];
+  total_decoded_bytes: number;
+  im_bytes: number;
+  dev_vm_bytes: number;
+  backup_system_bytes: number;
+  container_bloat_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface SnapshotActionResult {
+  success: boolean;
+  message: string;
+}
+
+export interface ZombieBuildItem {
+  id: string;
+  project_name: string;
+  project_path: string;
+  artifact_name: string;
+  artifact_kind: string;
+  path: string;
+  size_bytes: number;
+  file_count: number;
+  days_stale: number;
+  is_zombie: boolean;
+  hint: string;
+}
+
+export interface AiModelItem {
+  id: string;
+  provider: string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  file_count: number;
+  modified_days_ago: number | null;
+  hint: string;
+  can_trash: boolean;
+}
+
+export interface DevAiRadarResult {
+  scanned_roots: string[];
+  stale_days_threshold: number;
+  zombie_builds: ZombieBuildItem[];
+  ai_models: AiModelItem[];
+  total_builds_bytes: number;
+  total_zombie_bytes: number;
+  zombie_count: number;
+  total_ai_bytes: number;
   elapsed_ms: number;
 }

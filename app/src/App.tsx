@@ -200,6 +200,45 @@ export function App() {
     }
   };
 
+  const handleFreezeGroup = async (group: AppGroup, freeze: boolean) => {
+    try {
+      const results = await invoke<KillResult[]>("freeze_or_thaw_pids_cmd", {
+        pids: group.pids,
+        freeze,
+        groupName: group.name,
+      });
+      const ok = results.filter((r) => r.success).length;
+      showToast(
+        freeze
+          ? `❄️ 已冻结 ${group.name} (${ok}/${results.length} 进程 · CPU 已归零，保留现场)`
+          : `☀️ 已恢复 ${group.name} (${ok}/${results.length} 进程)`
+      );
+      setTimeout(fetchProcesses, 300);
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
+  const handleFreezePid = async (pid: number, name: string, freeze: boolean) => {
+    try {
+      const res = await invoke<KillResult>("freeze_or_thaw_pid_cmd", {
+        pid,
+        freeze,
+        processName: name,
+      });
+      if (res.success) {
+        showToast(
+          freeze ? `❄️ 已冻结 ${name} (PID ${pid})` : `☀️ 已恢复 ${name} (PID ${pid})`
+        );
+        setTimeout(fetchProcesses, 300);
+      } else {
+        showToast(`操作失败: ${res.error ?? "Permission denied"}`);
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  };
+
   const handleKillGroup = async (group: AppGroup, force: boolean) => {
     try {
       const results = await invoke<KillResult[]>("kill_pids", {
@@ -341,7 +380,7 @@ export function App() {
           className="drag-region h-11 flex items-center justify-end px-3"
         >
           <span className="pointer-events-none text-[10px] font-mono uppercase tracking-wider text-slate-500">
-            v0.1
+            v0.2
           </span>
         </div>
 
@@ -492,6 +531,8 @@ export function App() {
               onSortChange={setProcSort}
               filter={procFilter}
               onFilterChange={setProcFilter}
+              onFreezeGroup={handleFreezeGroup}
+              onFreezePid={handleFreezePid}
               onKillGroup={handleKillGroup}
               onKillPid={handleKillPid}
               onRevealPath={handleRevealPath}
@@ -524,6 +565,9 @@ export function App() {
               onRevealPath={handleRevealPath}
               onToast={showToast}
               onLidStateChange={setLidActive}
+              onFreezePid={handleFreezePid}
+              onKillPid={handleKillPid}
+              onCopyText={handleCopyText}
             />
           )}
 

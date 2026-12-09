@@ -1,3 +1,4 @@
+mod mcp;
 mod top;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -255,6 +256,53 @@ enum Commands {
         #[arg(short, long)]
         filter: Option<String>,
     },
+
+    /// Freeze (SIGSTOP) a heavy app or PID to drop its CPU to 0% without losing open state
+    Freeze {
+        /// App/process name or numeric PID (e.g. `macpulse freeze Chrome` or `macpulse freeze 12345`)
+        target: String,
+    },
+
+    /// Thaw / resume (SIGCONT) a previously frozen app or PID
+    Thaw {
+        /// App/process name or numeric PID
+        target: String,
+    },
+
+    /// Sleep & Battery Detective: show processes currently blocking sleep + recent DarkWake history
+    SleepAudit {
+        /// Maximum recent Sleep/Wake/DarkWake events to parse
+        #[arg(short = 'n', long, default_value_t = 40)]
+        events: usize,
+    },
+
+    /// System Data X-Ray: decode macOS 'System Data' bloat (APFS snapshots, IM containers, VMs, caches)
+    Xray {
+        /// Minimum culprit size in MB
+        #[arg(long, default_value_t = 50)]
+        min_mb: u64,
+
+        /// Ask macOS Time Machine to safely thin purgeable local APFS snapshots
+        #[arg(long)]
+        thin_snapshots: bool,
+    },
+
+    /// AI Model & Zombie Build Radar: find dormant project builds (node_modules/target/.venv) & local LLMs
+    Radar {
+        /// Optional workspace path to scan (defaults to common dev directories under ~)
+        path: Option<String>,
+
+        /// Days untouched to classify a project build directory as a zombie
+        #[arg(long, default_value_t = 14)]
+        stale_days: u64,
+
+        /// Minimum size in MB to report
+        #[arg(long, default_value_t = 20)]
+        min_mb: u64,
+    },
+
+    /// Run built-in Model Context Protocol (MCP) server over stdio for Claude/Cursor/Antigravity
+    Mcp,
 
     /// Launch the MacPulse native desktop & menu bar app
     Gui,
@@ -714,6 +762,25 @@ fn main() -> ExitCode {
             include_library,
         }) => handle_dupes(&engine, &path, min_mb, include_library, cli.json),
         Some(Commands::Outbound { filter }) => handle_outbound(&mut engine, filter, cli.json),
+        Some(Commands::Freeze { target }) => handle_freeze_thaw(&mut engine, &target, true, cli.json),
+        Some(Commands::Thaw { target }) => handle_freeze_thaw(&mut engine, &target, false, cli.json),
+        Some(Commands::SleepAudit { events }) => handle_sleep_audit(&engine, events, cli.json),
+        Some(Commands::Xray {
+            min_mb,
+            thin_snapshots,
+        }) => handle_xray(&engine, min_mb, thin_snapshots, cli.json),
+        Some(Commands::Radar {
+            path,
+            stale_days,
+            min_mb,
+        }) => handle_radar(&engine, path.as_deref(), stale_days, min_mb, cli.json),
+        Some(Commands::Mcp) => match mcp::run_mcp_server(&mut engine) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("MCP server error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Gui) => handle_gui(),
     }
 }
@@ -1505,6 +1572,312 @@ fn handle_clean(
         "macpulse clean --apply".cyan(),
         "MacPulse.app".cyan()
     );
+
+    ExitCode::SUCCESS
+}
+
+fn handle_freeze_thaw(
+    engine: &mut MacPulseEngine,
+    target: &str,
+    freeze: bool,
+    as_json: bool,
+) -> ExitCode {
+    let verb = if freeze { "Froze" } else { "Thawed" };
+    let mut target_pids: Vec<u32> = Vec::new();
+    let mut matched_label = target.to_string();
+
+    if let Ok(pid) = target.trim().parse::<u32>() {
+        if freeze {
+            let snap = engine.process_snapshot(ProcessSort::Cpu, None);
+            for g in &snap.groups {
+                if g.pids.contains(&pid) && macpulse_core::process::is_protected_from_freeze(&g.name)
+                {
+                    eprintln!(
+                        "{} Refusing to freeze protected macOS process `{}` (PID {pid})",
+                        "error:".red().bold(),
+                        g.name
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        target_pids.push(pid);
+    } else {
+        let q = target.trim().to_ascii_lowercase();
+        let snap = engine.process_snapshot(ProcessSort::Cpu, Some(target));
+        let matched = snap
+            .groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(target.trim()))
+            .or_else(|| {
+                snap.groups
+                    .iter()
+                    .find(|g| g.name.to_ascii_lowercase().contains(&q))
+            });
+        match matched {
+            Some(group) => {
+                if freeze && macpulse_core::process::is_protected_from_freeze(&group.name) {
+                    eprintln!(
+                        "{} Refusing to freeze protected macOS process `{}`",
+                        "error:".red().bold(),
+                        group.name
+                    );
+                    return ExitCode::FAILURE;
+                }
+                matched_label = format!("{} ({} procs)", group.name, group.pids.len());
+                target_pids.extend(&group.pids);
+            }
+            None => {
+                eprintln!(
+                    "{} No running app or process matched `{target}`",
+                    "error:".red().bold()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let results = if freeze {
+        engine.freeze_pids(&target_pids)
+    } else {
+        engine.thaw_pids(&target_pids)
+    };
+    let ok = results.iter().filter(|r| r.success).count();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "action": if freeze { "freeze" } else { "thaw" },
+                "target": matched_label,
+                "succeeded": ok,
+                "total": results.len(),
+                "results": results,
+            }))
+            .unwrap()
+        );
+    } else {
+        let icon = if freeze { "❄️" } else { "☀️" };
+        println!(
+            "{icon} {verb} {} ({ok}/{} PIDs)",
+            matched_label.white().bold(),
+            results.len()
+        );
+    }
+
+    if ok > 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn handle_sleep_audit(engine: &MacPulseEngine, max_events: usize, as_json: bool) -> ExitCode {
+    let report = engine.audit_sleep(max_events);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "{}  {} user sleep blockers · {} DarkWakes (in recent {} events)",
+        "● MacPulse Sleep & Battery Detective".cyan().bold(),
+        report.active_sleep_blocker_count.to_string().yellow().bold(),
+        report.dark_wake_count.to_string().magenta().bold(),
+        report.recent_events.len()
+    );
+    if let Some(cycle) = report.last_cycle_dark_wakes {
+        println!(
+            "  {} Last sleep cycle had {} DarkWakes",
+            "⚡".yellow(),
+            cycle.to_string().yellow().bold()
+        );
+    }
+
+    println!("\n{}", "Active Sleep-Blocking Assertions:".white().bold());
+    if report.blockers.is_empty() {
+        println!("  {}", "None — Mac is free to sleep normally.".green());
+    } else {
+        for b in report.blockers.iter().take(15) {
+            let tag = if b.is_system {
+                "sys".bright_black()
+            } else {
+                "APP".yellow().bold()
+            };
+            println!(
+                "  [{}] {:<20} PID {:<6} {:<10} {} {}",
+                tag,
+                truncate(&b.process_name, 20).white().bold(),
+                b.pid,
+                b.duration_text.cyan(),
+                b.assertion_type.bright_black(),
+                truncate(&b.reason, 42).bright_black()
+            );
+        }
+    }
+
+    if !report.top_culprits.is_empty() {
+        println!("\n{}", "Top Wake Culprits:".white().bold());
+        for c in &report.top_culprits {
+            println!("  {:>3}x  {}", c.count.to_string().cyan().bold(), c.label);
+        }
+    }
+
+    if !report.recent_events.is_empty() {
+        println!("\n{}", "Recent Sleep / Wake Timeline:".white().bold());
+        for ev in report.recent_events.iter().take(12) {
+            let kind_badge = match ev.kind.as_str() {
+                "dark_wake" => "DARKWAKE".magenta(),
+                "wake" => "WAKE    ".green(),
+                _ => "SLEEP   ".cyan(),
+            };
+            let batt = ev
+                .charge_percent
+                .map(|c| format!("{c}% {}", ev.power_source))
+                .unwrap_or_else(|| ev.power_source.clone());
+            println!(
+                "  {}  {}  {:<12}  {}",
+                ev.timestamp.bright_black(),
+                kind_badge,
+                batt.bright_black(),
+                ev.reason_label
+            );
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn handle_xray(
+    engine: &MacPulseEngine,
+    min_mb: u64,
+    thin_snapshots: bool,
+    as_json: bool,
+) -> ExitCode {
+    if thin_snapshots {
+        let res = macpulse_core::xray::thin_local_snapshots();
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            return if res.success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        println!(
+            "{} {}",
+            if res.success {
+                "✓".green().bold()
+            } else {
+                "✗".red().bold()
+            },
+            res.message
+        );
+        return if res.success {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let report = engine.scan_system_data_xray(min_mb * 1024 * 1024);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "{}  {} decoded · {} APFS snapshots ({} Time Machine / {} OS Update) in {:.2}s",
+        "● MacPulse System Data X-Ray".cyan().bold(),
+        format_bytes(report.total_decoded_bytes).yellow().bold(),
+        report.snapshots.len(),
+        report.tm_snapshot_count,
+        report.os_snapshot_count,
+        report.elapsed_ms as f64 / 1000.0
+    );
+
+    if !report.snapshots.is_empty() {
+        println!("\n{}", "APFS Snapshots:".white().bold());
+        for s in &report.snapshots {
+            let badge = if s.deletable {
+                "TM-LOCAL".yellow()
+            } else {
+                "OS-SYS  ".bright_black()
+            };
+            println!("  [{}] {}", badge, truncate(&s.name, 76));
+        }
+    }
+
+    println!("\n{}", "Top Hidden 'System Data' Culprits:".white().bold());
+    for it in report.items.iter().take(20) {
+        println!(
+            "  {:<10}  {:<34}  {}",
+            format_bytes(it.size_bytes).yellow().bold(),
+            truncate(&it.name, 34).white(),
+            truncate(&it.path, 44).bright_black()
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn handle_radar(
+    engine: &MacPulseEngine,
+    path: Option<&str>,
+    stale_days: u64,
+    min_mb: u64,
+    as_json: bool,
+) -> ExitCode {
+    let report = engine.scan_dev_ai_radar(path, stale_days, min_mb * 1024 * 1024);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    println!(
+        "{}  {} zombie builds ({} items, >={}d stale) · {} local AI models in {:.2}s",
+        "● MacPulse AI & Zombie Build Radar".cyan().bold(),
+        format_bytes(report.total_zombie_bytes).yellow().bold(),
+        report.zombie_count,
+        report.stale_days_threshold,
+        format_bytes(report.total_ai_bytes).magenta().bold(),
+        report.elapsed_ms as f64 / 1000.0
+    );
+
+    if !report.ai_models.is_empty() {
+        println!("\n{}", "Local AI Models (Ollama / HF / LM Studio / MLX):".white().bold());
+        for m in report.ai_models.iter().take(15) {
+            let age = m
+                .modified_days_ago
+                .map(|d| format!("{d}d"))
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "  {:<10}  {:<12}  {:<6}  {}",
+                format_bytes(m.size_bytes).magenta().bold(),
+                m.provider.cyan(),
+                age.bright_black(),
+                m.name.white()
+            );
+        }
+    }
+
+    if !report.zombie_builds.is_empty() {
+        println!("\n{}", "Project Build Artifacts:".white().bold());
+        for b in report.zombie_builds.iter().take(20) {
+            let status = if b.is_zombie {
+                format!("ZOMBIE {:>3}d", b.days_stale).yellow().bold()
+            } else {
+                format!("active {:>3}d", b.days_stale).green()
+            };
+            println!(
+                "  {:<10}  {}  {:<22}  {}",
+                format_bytes(b.size_bytes).bold(),
+                status,
+                truncate(&format!("{}/{}", b.project_name, b.artifact_name), 22).white(),
+                truncate(&b.path, 42).bright_black()
+            );
+        }
+    }
 
     ExitCode::SUCCESS
 }

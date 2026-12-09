@@ -3,8 +3,10 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  Play,
   Search,
   Skull,
+  Snowflake,
   XCircle,
 } from "lucide-react";
 import { AppGroup, ProcessCategory, ProcessSnapshot } from "../types";
@@ -16,6 +18,8 @@ interface ProcessesTabProps {
   onSortChange: (sort: "cpu" | "memory" | "count" | "name") => void;
   filter: string;
   onFilterChange: (q: string) => void;
+  onFreezeGroup: (group: AppGroup, freeze: boolean) => void;
+  onFreezePid: (pid: number, name: string, freeze: boolean) => void;
   onKillGroup: (group: AppGroup, force: boolean) => void;
   onKillPid: (pid: number, name: string, force: boolean) => void;
   onRevealPath: (path: string) => void;
@@ -27,6 +31,8 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
   onSortChange,
   filter,
   onFilterChange,
+  onFreezeGroup,
+  onFreezePid,
   onKillGroup,
   onKillPid,
   onRevealPath,
@@ -119,7 +125,7 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
 
       {/* Table */}
       <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
-        <div className="grid grid-cols-[1fr_68px_62px_84px_98px_104px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
+        <div className="grid grid-cols-[1fr_68px_62px_84px_98px_132px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
           <span>APPLICATION / PROCESS TREE</span>
           <span>TYPE</span>
           <span className="text-right">PROCS</span>
@@ -136,9 +142,9 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
               <div key={g.id}>
                 <div
                   onClick={() => canExpand && toggleExpand(g.id)}
-                  className={`grid grid-cols-[1fr_68px_62px_84px_98px_104px] items-center px-3.5 py-2 text-xs hover:bg-white/[0.035] transition ${
+                  className={`grid grid-cols-[1fr_68px_62px_84px_98px_132px] items-center px-3.5 py-2 text-xs hover:bg-white/[0.035] transition ${
                     canExpand ? "cursor-pointer" : ""
-                  }`}
+                  } ${g.is_frozen ? "bg-sky-500/[0.06]" : ""}`}
                 >
                   <div className="flex items-center gap-2 min-w-0 pr-2">
                     <span className="w-4 h-4 flex items-center justify-center text-slate-500 shrink-0">
@@ -153,6 +159,11 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                       )}
                     </span>
                     <span className="font-medium text-slate-100 truncate">{g.name}</span>
+                    {g.frozen_count > 0 && (
+                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/35 shrink-0">
+                        ❄️ {g.is_frozen ? "已冻结" : `${g.frozen_count} 冻结`}
+                      </span>
+                    )}
                     <span className="text-[10px] font-mono text-slate-500 shrink-0">
                       #{g.main_pid}
                     </span>
@@ -202,6 +213,25 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                       </button>
                     )}
                     <button
+                      title={
+                        g.is_frozen
+                          ? `恢复运行 ${g.name} (SIGCONT)`
+                          : `冻结 ${g.name} 使其 CPU 归零且保留现场 (SIGSTOP)`
+                      }
+                      onClick={() => onFreezeGroup(g, !g.is_frozen)}
+                      className={`p-1 rounded transition cursor-pointer ${
+                        g.is_frozen
+                          ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
+                          : "hover:bg-sky-500/20 text-slate-400 hover:text-sky-300"
+                      }`}
+                    >
+                      {g.is_frozen ? (
+                        <Play className="w-3.5 h-3.5" />
+                      ) : (
+                        <Snowflake className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
                       title={`Terminate ${g.name} (SIGTERM)`}
                       onClick={() => onKillGroup(g, false)}
                       className="p-1 rounded hover:bg-amber-500/20 text-slate-400 hover:text-amber-300 transition cursor-pointer"
@@ -224,11 +254,18 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                     {g.processes.slice(0, 25).map((p) => (
                       <div
                         key={p.pid}
-                        className="grid grid-cols-[1fr_68px_62px_84px_98px_104px] items-center px-3.5 py-1.5 text-[11px] hover:bg-white/[0.025]"
+                        className={`grid grid-cols-[1fr_68px_62px_84px_98px_132px] items-center px-3.5 py-1.5 text-[11px] hover:bg-white/[0.025] ${
+                          p.frozen ? "bg-sky-500/[0.06]" : ""
+                        }`}
                       >
                         <div className="pl-7 pr-3 min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="text-slate-300 truncate">{p.name}</span>
+                            {p.frozen && (
+                              <span className="text-[9px] font-mono px-1 rounded bg-sky-500/20 text-sky-300">
+                                ❄️ 冻结
+                              </span>
+                            )}
                             <span className="font-mono text-slate-500">PID {p.pid}</span>
                           </div>
                           <div className="text-[10px] font-mono text-slate-500 truncate">
@@ -244,6 +281,21 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                           {formatBytes(p.memory_bytes)}
                         </span>
                         <div className="flex items-center justify-end gap-1">
+                          <button
+                            title={p.frozen ? `恢复 PID ${p.pid} (SIGCONT)` : `冻结 PID ${p.pid} (SIGSTOP)`}
+                            onClick={() => onFreezePid(p.pid, p.name, !p.frozen)}
+                            className={`p-1 rounded cursor-pointer ${
+                              p.frozen
+                                ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
+                                : "hover:bg-sky-500/20 text-slate-500 hover:text-sky-300"
+                            }`}
+                          >
+                            {p.frozen ? (
+                              <Play className="w-3 h-3" />
+                            ) : (
+                              <Snowflake className="w-3 h-3" />
+                            )}
+                          </button>
                           <button
                             title={`Quit PID ${p.pid}`}
                             onClick={() => onKillPid(p.pid, p.name, false)}

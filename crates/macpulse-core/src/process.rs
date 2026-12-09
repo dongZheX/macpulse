@@ -32,6 +32,7 @@ pub struct ProcessEntry {
     pub exe: Option<String>,
     pub run_time_secs: u64,
     pub status: String,
+    pub frozen: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +43,8 @@ pub struct AppGroup {
     pub category: ProcessCategory,
     pub main_pid: u32,
     pub process_count: usize,
+    pub frozen_count: usize,
+    pub is_frozen: bool,
     pub cpu_percent: f32,
     pub cpu_normalized: f32,
     pub memory_bytes: u64,
@@ -280,6 +283,9 @@ pub fn collect_process_snapshot(
         let memory_bytes = proc.memory();
         let disk = proc.disk_usage();
 
+        let status_enum = proc.status();
+        let frozen = matches!(status_enum, sysinfo::ProcessStatus::Stop);
+
         let entry = ProcessEntry {
             pid: pid_u32,
             parent_pid,
@@ -296,7 +302,8 @@ pub fn collect_process_snapshot(
             cwd: cwd_str,
             exe: exe_str,
             run_time_secs: proc.run_time(),
-            status: format!("{:?}", proc.status()),
+            status: format!("{status_enum:?}"),
+            frozen,
         };
 
         let group = grouped.entry(group_key.clone()).or_insert_with(|| AppGroup {
@@ -306,6 +313,8 @@ pub fn collect_process_snapshot(
             category,
             main_pid: pid_u32,
             process_count: 0,
+            frozen_count: 0,
+            is_frozen: false,
             cpu_percent: 0.0,
             cpu_normalized: 0.0,
             memory_bytes: 0,
@@ -328,6 +337,10 @@ pub fn collect_process_snapshot(
         }
 
         group.process_count += 1;
+        if entry.frozen {
+            group.frozen_count += 1;
+        }
+        group.is_frozen = group.frozen_count > 0 && group.frozen_count == group.process_count;
         group.cpu_percent += entry.cpu_percent;
         group.cpu_normalized += entry.cpu_normalized;
         group.memory_bytes = group.memory_bytes.saturating_add(entry.memory_bytes);
@@ -427,6 +440,68 @@ pub fn kill_pid(pid: u32, force: bool) -> KillResult {
 /// Signal a list of PIDs (e.g., an entire app group).
 pub fn kill_pids(pids: &[u32], force: bool) -> Vec<KillResult> {
     pids.iter().map(|&pid| kill_pid(pid, force)).collect()
+}
+
+/// Freeze (SIGSTOP) or Thaw (SIGCONT) a single process without losing its memory/UI state.
+/// Refuses to freeze PID <= 1 or MacPulse's own process.
+pub fn freeze_or_thaw_pid(pid: u32, freeze: bool) -> KillResult {
+    if pid <= 1 {
+        return KillResult {
+            pid,
+            success: false,
+            error: Some("Refusing to freeze/thaw PID <= 1".to_string()),
+        };
+    }
+    if freeze && pid == std::process::id() {
+        return KillResult {
+            pid,
+            success: false,
+            error: Some("Refusing to freeze MacPulse itself".to_string()),
+        };
+    }
+
+    let sig = if freeze { libc::SIGSTOP } else { libc::SIGCONT };
+    // SAFETY: Standard POSIX `kill(2)` with validated PID > 1.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+    if rc == 0 {
+        KillResult {
+            pid,
+            success: true,
+            error: None,
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        KillResult {
+            pid,
+            success: false,
+            error: Some(err.to_string()),
+        }
+    }
+}
+
+/// Freeze (SIGSTOP) or Thaw (SIGCONT) a list of PIDs (e.g. an entire app process tree).
+pub fn freeze_or_thaw_pids(pids: &[u32], freeze: bool) -> Vec<KillResult> {
+    pids.iter()
+        .map(|&pid| freeze_or_thaw_pid(pid, freeze))
+        .collect()
+}
+
+const PROTECTED_FREEZE_NAMES: &[&str] = &[
+    "kernel_task",
+    "launchd",
+    "windowserver",
+    "loginwindow",
+    "finder",
+    "dock",
+    "systemuiserver",
+    "macpulse",
+    "macpulse-app",
+];
+
+/// Returns true if freezing this process/app name could lock up the macOS desktop session.
+pub fn is_protected_from_freeze(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    PROTECTED_FREEZE_NAMES.iter().any(|p| lower == *p)
 }
 
 #[cfg(test)]

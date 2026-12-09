@@ -17,7 +17,9 @@ import {
   Loader2,
   Lock,
   Minus,
+  Radar,
   RefreshCw,
+  ScanSearch,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -37,13 +39,15 @@ import {
 } from "../types";
 import { formatBytes } from "../format";
 import { useSmartSelection } from "../hooks/useSmartSelection";
+import { XrayView } from "./XrayView";
+import { RadarView } from "./RadarView";
 
 interface DiskCleanTabProps {
   onRevealPath: (path: string) => void;
   onToast: (msg: string) => void;
 }
 
-type SubMode = "cleaner" | "types" | "large" | "tiny" | "dupes" | "explorer";
+type SubMode = "cleaner" | "xray" | "radar" | "types" | "large" | "tiny" | "dupes" | "explorer";
 
 const TREEMAP_PALETTE = [
   "from-cyan-500/35 to-cyan-600/20 border-cyan-400/35 hover:border-cyan-300/60",
@@ -667,12 +671,14 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
         </div>
       )}
 
-      {/* Top 5-Mode Switcher */}
+      {/* Top Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center rounded-lg bg-white/[0.03] border border-white/[0.08] p-0.5 text-xs">
+        <div className="flex flex-wrap items-center rounded-lg bg-white/[0.03] border border-white/[0.08] p-0.5 text-xs">
           {(
             [
               { id: "cleaner", label: "缓存与产物", icon: Sparkles },
+              { id: "xray", label: "系统数据透视", icon: ScanSearch },
+              { id: "radar", label: "AI & 僵尸构建", icon: Radar },
               { id: "types", label: "按类型清理", icon: Layers },
               { id: "large", label: "大文件", icon: FileArchive },
               { id: "tiny", label: "碎文件热点", icon: Grid2x2 },
@@ -1953,6 +1959,24 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
             </>
           ) : null}
         </div>
+      )}
+
+      {/* ==================== X-RAY MODE ==================== */}
+      {mode === "xray" && (
+        <XrayView
+          onRevealPath={onRevealPath}
+          onToast={onToast}
+          onTrashChanged={refreshTrashSize}
+        />
+      )}
+
+      {/* ==================== AI & ZOMBIE BUILD RADAR MODE ==================== */}
+      {mode === "radar" && (
+        <RadarView
+          onRevealPath={onRevealPath}
+          onToast={onToast}
+          onTrashChanged={refreshTrashSize}
+        />
       )}
     </div>
   );

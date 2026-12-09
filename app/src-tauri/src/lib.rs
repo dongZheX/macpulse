@@ -13,8 +13,9 @@ use macpulse_core::{
         scan_fragmented_dirs, scan_large_files, trash_paths, trash_size_bytes,
     },
     ports::{OutboundConn, PortEntry},
-    power::SleepGuardStatus,
-    process::{KillResult, ProcessSnapshot, ProcessSort},
+    power::{SleepAuditReport, SleepGuardStatus, audit_sleep},
+    process::{KillResult, ProcessSnapshot, ProcessSort, is_protected_from_freeze},
+    radar::{DevAiRadarResult, scan_dev_ai_radar},
     startup::{
         StartupScanResult, list_startup_items, set_user_startup_enabled, trash_user_startup_item,
     },
@@ -23,6 +24,10 @@ use macpulse_core::{
         ToolboxState, clear_clipboard, flush_dns_cache, get_toolbox_state, is_lid_sleep_disabled,
         set_lid_sleep_disabled, set_screenshot_format, set_screenshot_no_shadow,
         set_show_desktop_icons, set_show_hidden_files, sleep_display_now,
+    },
+    xray::{
+        SnapshotActionResult, SystemDataXrayResult, delete_tm_snapshot, scan_system_data_xray,
+        thin_local_snapshots,
     },
 };
 use std::process::Command;
@@ -111,6 +116,99 @@ fn kill_pids(
         .lock()
         .map_err(|_| "Engine lock poisoned".to_string())?;
     Ok(eng.kill_pids(&pids, force))
+}
+
+#[tauri::command]
+fn freeze_or_thaw_pid_cmd(
+    state: State<'_, EngineState>,
+    pid: u32,
+    freeze: bool,
+    process_name: Option<String>,
+) -> Result<KillResult, String> {
+    if freeze
+        && let Some(name) = process_name.as_deref()
+        && is_protected_from_freeze(name)
+    {
+        return Err(format!("为防止系统桌面无响应，已拒绝冻结核心系统进程 `{name}`"));
+    }
+    let eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(if freeze {
+        eng.freeze_pid(pid)
+    } else {
+        eng.thaw_pid(pid)
+    })
+}
+
+#[tauri::command]
+fn freeze_or_thaw_pids_cmd(
+    state: State<'_, EngineState>,
+    pids: Vec<u32>,
+    freeze: bool,
+    group_name: Option<String>,
+) -> Result<Vec<KillResult>, String> {
+    if freeze
+        && let Some(name) = group_name.as_deref()
+        && is_protected_from_freeze(name)
+    {
+        return Err(format!("为防止系统桌面无响应，已拒绝冻结核心系统进程 `{name}`"));
+    }
+    let eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(if freeze {
+        eng.freeze_pids(&pids)
+    } else {
+        eng.thaw_pids(&pids)
+    })
+}
+
+#[tauri::command]
+async fn audit_sleep_cmd(max_events: Option<usize>) -> Result<SleepAuditReport, String> {
+    let max_ev = max_events.unwrap_or(50);
+    tauri::async_runtime::spawn_blocking(move || audit_sleep(max_ev))
+        .await
+        .map_err(|e| format!("Sleep audit failed: {e}"))
+}
+
+#[tauri::command]
+async fn scan_system_data_xray_cmd(min_mb: Option<u64>) -> Result<SystemDataXrayResult, String> {
+    let min_bytes = min_mb.unwrap_or(30) * 1024 * 1024;
+    tauri::async_runtime::spawn_blocking(move || scan_system_data_xray(min_bytes))
+        .await
+        .map_err(|e| format!("System Data X-Ray failed: {e}"))
+}
+
+#[tauri::command]
+async fn thin_local_snapshots_cmd() -> Result<SnapshotActionResult, String> {
+    tauri::async_runtime::spawn_blocking(thin_local_snapshots)
+        .await
+        .map_err(|e| format!("Snapshot thin failed: {e}"))
+}
+
+#[tauri::command]
+async fn delete_tm_snapshot_cmd(date_tag: String) -> Result<SnapshotActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_tm_snapshot(&date_tag))
+        .await
+        .map_err(|e| format!("Snapshot delete failed: {e}"))
+}
+
+#[tauri::command]
+async fn scan_dev_ai_radar_cmd(
+    path: Option<String>,
+    stale_days: Option<u64>,
+    min_mb: Option<u64>,
+) -> Result<DevAiRadarResult, String> {
+    let days = stale_days.unwrap_or(14);
+    let min_bytes = min_mb.unwrap_or(20) * 1024 * 1024;
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_dev_ai_radar(path.as_deref(), days, min_bytes)
+    })
+    .await
+    .map_err(|e| format!("AI & Zombie Build radar failed: {e}"))
 }
 
 #[tauri::command]
@@ -513,6 +611,13 @@ pub fn run() {
             get_outbound_connections,
             kill_pid,
             kill_pids,
+            freeze_or_thaw_pid_cmd,
+            freeze_or_thaw_pids_cmd,
+            audit_sleep_cmd,
+            scan_system_data_xray_cmd,
+            thin_local_snapshots_cmd,
+            delete_tm_snapshot_cmd,
+            scan_dev_ai_radar_cmd,
             kill_port,
             get_sleep_guard_status,
             toggle_sleep_guard,

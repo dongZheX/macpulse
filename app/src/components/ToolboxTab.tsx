@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
+  Bot,
   Camera,
   ClipboardX,
   Coffee,
+  Copy,
   Eye,
   EyeOff,
   FolderOpen,
@@ -12,10 +14,14 @@ import {
   Laptop,
   Loader2,
   MonitorOff,
+  Moon,
+  RefreshCw,
+  Snowflake,
   Sparkles,
+  XCircle,
   Zap,
 } from "lucide-react";
-import { SleepGuardStatus, SystemSnapshot, ToolboxState } from "../types";
+import { SleepAuditReport, SleepGuardStatus, SystemSnapshot, ToolboxState } from "../types";
 
 interface ToolboxTabProps {
   systemSnap: SystemSnapshot | null;
@@ -24,7 +30,19 @@ interface ToolboxTabProps {
   onRevealPath: (path: string) => void;
   onToast: (msg: string) => void;
   onLidStateChange?: (active: boolean) => void;
+  onFreezePid?: (pid: number, name: string, freeze: boolean) => void;
+  onKillPid?: (pid: number, name: string, force: boolean) => void;
+  onCopyText?: (text: string, label: string) => void;
 }
+
+const MCP_CONFIG_SNIPPET = `{
+  "mcpServers": {
+    "macpulse": {
+      "command": "macpulse",
+      "args": ["mcp"]
+    }
+  }
+}`;
 
 export const ToolboxTab: React.FC<ToolboxTabProps> = ({
   systemSnap,
@@ -33,9 +51,26 @@ export const ToolboxTab: React.FC<ToolboxTabProps> = ({
   onRevealPath,
   onToast,
   onLidStateChange,
+  onFreezePid,
+  onKillPid,
+  onCopyText,
 }) => {
   const [state, setState] = useState<ToolboxState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [sleepAudit, setSleepAudit] = useState<SleepAuditReport | null>(null);
+  const [auditLoading, setAuditLoading] = useState(false);
+
+  const loadSleepAudit = useCallback(async () => {
+    setAuditLoading(true);
+    try {
+      const rep = await invoke<SleepAuditReport>("audit_sleep_cmd", { maxEvents: 40 });
+      setSleepAudit(rep);
+    } catch (err) {
+      onToast(`睡眠侦探读取失败: ${String(err)}`);
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [onToast]);
 
   const loadState = useCallback(async () => {
     try {
@@ -49,7 +84,8 @@ export const ToolboxTab: React.FC<ToolboxTabProps> = ({
 
   useEffect(() => {
     loadState();
-  }, [loadState]);
+    loadSleepAudit();
+  }, [loadState, loadSleepAudit]);
 
   const handleToggleLid = async () => {
     if (!state) return;
@@ -460,6 +496,233 @@ export const ToolboxTab: React.FC<ToolboxTabProps> = ({
               ))}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Sleep Blocker & Overnight Wake Detective */}
+      <div className="rounded-2xl border border-indigo-500/25 bg-indigo-500/[0.05] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/35">
+              <Moon className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  睡眠阻断 & 夜间偷电真凶侦探
+                </h3>
+                {sleepAudit && (
+                  <>
+                    <span
+                      className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                        sleepAudit.active_sleep_blocker_count > 0
+                          ? "bg-amber-500/20 text-amber-200 border-amber-500/35"
+                          : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                      }`}
+                    >
+                      {sleepAudit.active_sleep_blocker_count > 0
+                        ? `⚠️ ${sleepAudit.active_sleep_blocker_count} 个应用正在阻止休眠`
+                        : "✓ 当前无应用阻止休眠"}
+                    </span>
+                    {sleepAudit.last_cycle_dark_wakes !== null && (
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-500/35">
+                        上次休眠周期 DarkWake {sleepAudit.last_cycle_dark_wakes} 次
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                实时解析 <code className="text-slate-300">pmset -g assertions / log</code>，直接点名阻止合盖休眠的进程与夜间反复唤醒元凶
+              </p>
+            </div>
+          </div>
+
+          <button
+            onClick={loadSleepAudit}
+            disabled={auditLoading}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.1] text-slate-200 transition cursor-pointer disabled:opacity-50"
+          >
+            {auditLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            刷新诊断
+          </button>
+        </div>
+
+        {sleepAudit && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {/* Active Blockers */}
+            <div className="rounded-xl border border-white/[0.07] bg-black/20 p-3 space-y-2">
+              <div className="text-[11px] font-medium text-slate-300">
+                当前活跃的防休眠断言（{sleepAudit.blockers.length}）
+              </div>
+              {sleepAudit.blockers.length === 0 ? (
+                <div className="text-xs text-emerald-300/80 py-4 text-center">
+                  一切正常，没有进程阻止系统休眠
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                  {sleepAudit.blockers.map((b, i) => (
+                    <div
+                      key={`${b.pid}-${b.assertion_type}-${i}`}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.05] text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`text-[9px] font-mono px-1.5 py-0.5 rounded uppercase ${
+                              b.is_system
+                                ? "bg-slate-500/20 text-slate-400"
+                                : "bg-amber-500/20 text-amber-200 font-semibold"
+                            }`}
+                          >
+                            {b.is_system ? "SYS" : "APP"}
+                          </span>
+                          <span className="font-medium text-slate-100 truncate">
+                            {b.process_name}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-500">#{b.pid}</span>
+                          <span className="font-mono text-[10px] text-cyan-300">
+                            持续 {b.duration_text}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                          {b.assertion_type}
+                          {b.reason ? ` · ${b.reason}` : ""}
+                        </div>
+                      </div>
+
+                      {!b.is_system && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onFreezePid && (
+                            <button
+                              title={`冻结 ${b.process_name} (SIGSTOP)`}
+                              onClick={() => {
+                                onFreezePid(b.pid, b.process_name, true);
+                                setTimeout(loadSleepAudit, 450);
+                              }}
+                              className="p-1 rounded hover:bg-sky-500/20 text-slate-400 hover:text-sky-300 cursor-pointer"
+                            >
+                              <Snowflake className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onKillPid && (
+                            <button
+                              title={`结束 ${b.process_name} (SIGTERM)`}
+                              onClick={() => {
+                                onKillPid(b.pid, b.process_name, false);
+                                setTimeout(loadSleepAudit, 450);
+                              }}
+                              className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 cursor-pointer"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Wake History & Top Culprits */}
+            <div className="rounded-xl border border-white/[0.07] bg-black/20 p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-300">
+                <span>近期休眠 / DarkWake 唤醒时间线</span>
+                <span className="font-mono text-[10px] text-slate-500">
+                  DarkWake {sleepAudit.dark_wake_count} · 正常唤醒 {sleepAudit.full_wake_count}
+                </span>
+              </div>
+
+              {sleepAudit.top_culprits.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {sleepAudit.top_culprits.slice(0, 4).map((c) => (
+                    <span
+                      key={c.label}
+                      className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-200 border border-indigo-500/30"
+                    >
+                      {c.label} ×{c.count}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-1 max-h-36 overflow-y-auto">
+                {sleepAudit.recent_events.slice(0, 12).map((ev, idx) => (
+                  <div
+                    key={`${ev.timestamp}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-[10px] px-2 py-1 rounded bg-white/[0.025]"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-slate-500 shrink-0">
+                        {ev.timestamp.slice(5)}
+                      </span>
+                      <span
+                        className={`font-mono px-1 rounded shrink-0 ${
+                          ev.kind === "dark_wake"
+                            ? "bg-violet-500/20 text-violet-300"
+                            : ev.kind === "wake"
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-cyan-500/15 text-cyan-300"
+                        }`}
+                      >
+                        {ev.kind === "dark_wake"
+                          ? "DARKWAKE"
+                          : ev.kind === "wake"
+                            ? "WAKE"
+                            : "SLEEP"}
+                      </span>
+                      <span className="text-slate-300 truncate">{ev.reason_label}</span>
+                    </div>
+                    {ev.charge_percent !== null && (
+                      <span className="font-mono text-slate-400 shrink-0">
+                        {ev.charge_percent}% {ev.power_source}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Built-in AI Agent MCP Server Integration */}
+      <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.05] p-4 flex flex-col md:flex-row items-start justify-between gap-4">
+        <div className="space-y-1.5 flex-1">
+          <div className="flex items-center gap-2">
+            <Bot className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-sm font-semibold text-white">
+              内置 AI Agent MCP Server（<code className="text-emerald-300">macpulse mcp</code>）
+            </h3>
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-500/35">
+              10 Tools · Stdio JSON-RPC
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            将以下配置粘贴到 Claude Desktop / Cursor / Windsurf / Antigravity 的 MCP 配置中，即可让 AI 直接帮你排查系统卡顿、杀冲突端口、冻结失控进程、透视「系统数据」和扫描僵尸构建。
+          </p>
+        </div>
+
+        <div className="w-full md:w-80 shrink-0 space-y-1.5">
+          <pre className="text-[10px] font-mono text-emerald-200 bg-black/35 border border-white/[0.08] rounded-xl p-2.5 overflow-x-auto leading-relaxed">
+            {MCP_CONFIG_SNIPPET}
+          </pre>
+          <button
+            onClick={() =>
+              onCopyText
+                ? onCopyText(MCP_CONFIG_SNIPPET, "MCP Server JSON 配置")
+                : navigator.clipboard.writeText(MCP_CONFIG_SNIPPET)
+            }
+            className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-200 font-medium transition cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            一键复制 MCP 配置
+          </button>
         </div>
       </div>
     </div>

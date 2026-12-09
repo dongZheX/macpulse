@@ -5,9 +5,11 @@ pub mod format;
 pub mod ports;
 pub mod power;
 pub mod process;
+pub mod radar;
 pub mod startup;
 pub mod system;
 pub mod tools;
+pub mod xray;
 
 use crate::apps::{
     AppUninstallPlan, InstalledAppsResult, OrphanScanResult, UninstallItemResult,
@@ -23,15 +25,18 @@ use crate::disk::{
 use crate::ports::{
     OutboundConn, PortEntry, kill_by_port, list_listening_ports, list_outbound_connections,
 };
-use crate::power::{SleepGuard, SleepGuardStatus};
+use crate::power::{SleepAuditReport, SleepGuard, SleepGuardStatus, audit_sleep};
 use crate::process::{
-    KillResult, ProcessSnapshot, ProcessSort, collect_process_snapshot, kill_pid, kill_pids,
+    KillResult, ProcessSnapshot, ProcessSort, collect_process_snapshot, freeze_or_thaw_pid,
+    freeze_or_thaw_pids, kill_pid, kill_pids,
 };
+use crate::radar::{DevAiRadarResult, scan_dev_ai_radar};
 use crate::startup::{StartupScanResult, list_startup_items};
 use crate::system::{
     BatteryCache, CoreUsage, CpuMetrics, HostInfo, MemoryMetrics, NetworkTracker, SystemSnapshot,
     collect_host_info, collect_root_disk, read_memory_pressure,
 };
+use crate::xray::{SystemDataXrayResult, scan_system_data_xray};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
     CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate,
@@ -237,6 +242,22 @@ impl MacPulseEngine {
         kill_pids(pids, force)
     }
 
+    pub fn freeze_pid(&self, pid: u32) -> KillResult {
+        freeze_or_thaw_pid(pid, true)
+    }
+
+    pub fn thaw_pid(&self, pid: u32) -> KillResult {
+        freeze_or_thaw_pid(pid, false)
+    }
+
+    pub fn freeze_pids(&self, pids: &[u32]) -> Vec<KillResult> {
+        freeze_or_thaw_pids(pids, true)
+    }
+
+    pub fn thaw_pids(&self, pids: &[u32]) -> Vec<KillResult> {
+        freeze_or_thaw_pids(pids, false)
+    }
+
     pub fn kill_port(&mut self, port: u16, force: bool) -> Result<Vec<KillResult>, String> {
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
@@ -378,5 +399,25 @@ impl MacPulseEngine {
     /// Scan user & system macOS LaunchAgents / LaunchDaemons with orphan detection.
     pub fn list_startup_items(&self) -> StartupScanResult {
         list_startup_items()
+    }
+
+    /// Audit active sleep-blocking assertions and recent DarkWake / Wake history.
+    pub fn audit_sleep(&self, max_events: usize) -> SleepAuditReport {
+        audit_sleep(max_events)
+    }
+
+    /// System Data X-Ray: decode macOS "System Data" into APFS snapshots, IM containers, VMs, and caches.
+    pub fn scan_system_data_xray(&self, min_size_bytes: u64) -> SystemDataXrayResult {
+        scan_system_data_xray(min_size_bytes)
+    }
+
+    /// AI Model & Zombie Build Radar: find dormant build directories and local LLM weights.
+    pub fn scan_dev_ai_radar(
+        &self,
+        custom_root: Option<&str>,
+        stale_days: u64,
+        min_size_bytes: u64,
+    ) -> DevAiRadarResult {
+        scan_dev_ai_radar(custom_root, stale_days, min_size_bytes)
     }
 }
