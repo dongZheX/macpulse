@@ -1,0 +1,1131 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Check,
+  Copy,
+  Flame,
+  FolderOpen,
+  Ghost,
+  Loader2,
+  Minus,
+  Package,
+  Power,
+  RefreshCw,
+  Rocket,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  Skull,
+  Trash2,
+} from "lucide-react";
+import {
+  AppUninstallPlan,
+  InstalledApp,
+  InstalledAppsResult,
+  OrphanScanResult,
+  StartupItem,
+  StartupScanResult,
+  UninstallItemResult,
+} from "../types";
+import { formatBytes } from "../format";
+import { useSmartSelection } from "../hooks/useSmartSelection";
+
+interface AppsTabProps {
+  onRevealPath: (path: string) => void;
+  onToast: (msg: string) => void;
+}
+
+type AppsMode = "installed" | "orphans" | "startup";
+type AppSort = "size" | "name" | "recent";
+
+export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
+  const [mode, setMode] = useState<AppsMode>("installed");
+
+  // Installed apps state
+  const [appsData, setAppsData] = useState<InstalledAppsResult | null>(null);
+  const [loadingList, setLoadingList] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState<AppSort>("size");
+
+  // Active uninstall plan state
+  const [activeApp, setActiveApp] = useState<InstalledApp | null>(null);
+  const [plan, setPlan] = useState<AppUninstallPlan | null>(null);
+  const [loadingPlan, setLoadingPlan] = useState(false);
+  const [checkedPaths, setCheckedPaths] = useState<Record<string, boolean>>({});
+  const [uninstalling, setUninstalling] = useState(false);
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmKey) return;
+    const t = setTimeout(() => setConfirmKey(null), 4000);
+    return () => clearTimeout(t);
+  }, [confirmKey]);
+
+  // Orphaned leftovers state (Pearcleaner style)
+  const [orphans, setOrphans] = useState<OrphanScanResult | null>(null);
+  const [loadingOrphans, setLoadingOrphans] = useState(false);
+  const [orphanSearch, setOrphanSearch] = useState("");
+
+  const visibleOrphans = useMemo(() => {
+    const list = orphans?.items ?? [];
+    const q = orphanSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (o) => o.name.toLowerCase().includes(q) || o.path.toLowerCase().includes(q)
+    );
+  }, [orphans, orphanSearch]);
+
+  const orphanSel = useSmartSelection(
+    useMemo(() => visibleOrphans.map((o) => o.path), [visibleOrphans])
+  );
+
+  // Startup Items / LaunchAgents state
+  const [startup, setStartup] = useState<StartupScanResult | null>(null);
+  const [loadingStartup, setLoadingStartup] = useState(false);
+  const [startupFilter, setStartupFilter] = useState<"all" | "orphan" | "running" | "user">("all");
+  const [startupSearch, setStartupSearch] = useState("");
+  const [busyStartupId, setBusyStartupId] = useState<string | null>(null);
+
+  const loadStartup = useCallback(async () => {
+    setLoadingStartup(true);
+    try {
+      const res = await invoke<StartupScanResult>("list_startup_items_cmd");
+      setStartup(res);
+    } catch (err) {
+      onToast(`扫描开机自启项失败: ${String(err)}`);
+    } finally {
+      setLoadingStartup(false);
+    }
+  }, [onToast]);
+
+  const handleToggleStartup = async (item: StartupItem) => {
+    setBusyStartupId(item.id);
+    try {
+      const nextEnable = item.disabled || !item.loaded;
+      await invoke("set_user_startup_enabled_cmd", {
+        plistPath: item.plist_path,
+        enable: nextEnable,
+      });
+      onToast(`${nextEnable ? "已启用" : "已禁用"}自启项 ${item.name}`);
+      await loadStartup();
+    } catch (err) {
+      onToast(String(err));
+    } finally {
+      setBusyStartupId(null);
+    }
+  };
+
+  const handleTrashStartup = async (item: StartupItem) => {
+    setBusyStartupId(item.id);
+    try {
+      await invoke("trash_user_startup_item_cmd", { plistPath: item.plist_path });
+      onToast(`已卸载并将自启项 ${item.name} 移入废纸篓`);
+      await loadStartup();
+    } catch (err) {
+      onToast(String(err));
+    } finally {
+      setBusyStartupId(null);
+    }
+  };
+
+  const visibleStartup = useMemo(() => {
+    const list = startup?.items ?? [];
+    const q = startupSearch.trim().toLowerCase();
+    return list.filter((i) => {
+      if (startupFilter === "orphan" && !i.is_orphan) return false;
+      if (startupFilter === "running" && i.pid === null) return false;
+      if (startupFilter === "user" && !i.can_manage) return false;
+      if (
+        q &&
+        !i.name.toLowerCase().includes(q) &&
+        !i.label.toLowerCase().includes(q) &&
+        !(i.program?.toLowerCase().includes(q) ?? false)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [startup, startupFilter, startupSearch]);
+
+  const loadApps = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const res = await invoke<InstalledAppsResult>("list_installed_apps_cmd");
+      setAppsData(res);
+    } catch (err) {
+      onToast(`加载已安装软件失败: ${String(err)}`);
+    } finally {
+      setLoadingList(false);
+    }
+  }, [onToast]);
+
+  const loadOrphans = useCallback(async () => {
+    setLoadingOrphans(true);
+    try {
+      const res = await invoke<OrphanScanResult>("scan_orphaned_leftovers_cmd", {
+        minMb: 5,
+      });
+      setOrphans(res);
+      orphanSel.clear();
+    } catch (err) {
+      onToast(`孤儿残留扫描失败: ${String(err)}`);
+    } finally {
+      setLoadingOrphans(false);
+    }
+  }, [onToast, orphanSel.clear]);
+
+  useEffect(() => {
+    loadApps();
+  }, [loadApps]);
+
+  useEffect(() => {
+    if (mode === "orphans" && !orphans && !loadingOrphans) {
+      loadOrphans();
+    }
+    if (mode === "startup" && !startup && !loadingStartup) {
+      loadStartup();
+    }
+  }, [mode, orphans, loadingOrphans, loadOrphans, startup, loadingStartup, loadStartup]);
+
+  const inspectApp = useCallback(
+    async (app: InstalledApp) => {
+      setActiveApp(app);
+      setPlan(null);
+      setLoadingPlan(true);
+      try {
+        const res = await invoke<AppUninstallPlan>("inspect_app_uninstall_cmd", {
+          appPath: app.path,
+        });
+        setPlan(res);
+        // Pre-select the .app bundle + all user-space leftovers (don't auto-check admin-only system files)
+        const initChecked: Record<string, boolean> = { [res.app.path]: true };
+        for (const l of res.leftovers) {
+          if (!l.requires_admin) {
+            initChecked[l.path] = true;
+          }
+        }
+        setCheckedPaths(initChecked);
+      } catch (err) {
+        onToast(`扫描残留失败: ${String(err)}`);
+      } finally {
+        setLoadingPlan(false);
+      }
+    },
+    [onToast]
+  );
+
+  const filteredApps = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    let list = [...(appsData?.apps ?? [])];
+    if (q) {
+      list = list.filter(
+        (a) =>
+          a.name.toLowerCase().includes(q) ||
+          (a.bundle_id?.toLowerCase().includes(q) ?? false) ||
+          a.arch.toLowerCase().includes(q)
+      );
+    }
+    list.sort((a, b) => {
+      if (sort === "name") return a.name.localeCompare(b.name);
+      if (sort === "recent") {
+        return (a.modified_days_ago ?? 99999) - (b.modified_days_ago ?? 99999);
+      }
+      return b.size_bytes - a.size_bytes;
+    });
+    return list;
+  }, [appsData, filter, sort]);
+
+  const selectedTargets = useMemo(() => {
+    if (!plan) return [];
+    const items: { path: string; size_bytes: number }[] = [];
+    if (checkedPaths[plan.app.path]) {
+      items.push({ path: plan.app.path, size_bytes: plan.app.size_bytes });
+    }
+    for (const l of plan.leftovers) {
+      if (checkedPaths[l.path]) {
+        items.push({ path: l.path, size_bytes: l.size_bytes });
+      }
+    }
+    return items;
+  }, [plan, checkedPaths]);
+
+  const selectedTotalBytes = useMemo(
+    () => selectedTargets.reduce((sum, i) => sum + i.size_bytes, 0),
+    [selectedTargets]
+  );
+
+  const selectedOrphanItems = useMemo(
+    () => visibleOrphans.filter((o) => orphanSel.isSelected(o.path)),
+    [visibleOrphans, orphanSel]
+  );
+  const selectedOrphanBytes = useMemo(
+    () => selectedOrphanItems.reduce((sum, o) => sum + o.size_bytes, 0),
+    [selectedOrphanItems]
+  );
+
+  const executeUninstall = async (forceQuit: boolean, permanent = false) => {
+    if (!plan || selectedTargets.length === 0) return;
+    if (permanent && confirmKey !== "app_perm") {
+      setConfirmKey("app_perm");
+      return;
+    }
+    setUninstalling(true);
+    setConfirmKey(null);
+    try {
+      const quitPids = plan.app.running ? plan.app.running_pids : [];
+      const results = await invoke<UninstallItemResult[]>("uninstall_paths_cmd", {
+        paths: selectedTargets.map((t) => t.path),
+        quitPids,
+        forceQuit,
+        permanent,
+      });
+      const ok = results.filter((r) => r.success);
+      const freed = ok.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
+      const failed = results.length - ok.length;
+      const verb = permanent ? "彻底删除并释放" : "移入废纸篓";
+      if (failed === 0) {
+        onToast(`已将 ${plan.app.name} 的 ${ok.length} 项${verb}（${formatBytes(freed)}）`);
+      } else {
+        const firstErr = results.find((r) => !r.success)?.error;
+        onToast(
+          `已${verb} ${ok.length}/${results.length} 项（${formatBytes(freed)}）${
+            firstErr ? ` · ${firstErr}` : ""
+          }`
+        );
+      }
+      const removedApp = ok.some((r) => r.path === plan.app.path);
+      if (removedApp) {
+        setActiveApp(null);
+        setPlan(null);
+      } else {
+        await inspectApp(plan.app);
+      }
+      await loadApps();
+    } catch (err) {
+      onToast(`卸载失败: ${String(err)}`);
+    } finally {
+      setUninstalling(false);
+    }
+  };
+
+  const handleTrashOrphans = async (permanent = false) => {
+    if (selectedOrphanItems.length === 0) return;
+    if (permanent && confirmKey !== "orphan_perm") {
+      setConfirmKey("orphan_perm");
+      return;
+    }
+    setUninstalling(true);
+    setConfirmKey(null);
+    try {
+      const results = await invoke<UninstallItemResult[]>("uninstall_paths_cmd", {
+        paths: selectedOrphanItems.map((o) => o.path),
+        quitPids: [],
+        forceQuit: false,
+        permanent,
+      });
+      const ok = results.filter((r) => r.success);
+      const freed = ok.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
+      const verb = permanent ? "彻底清除并释放" : "移入废纸篓";
+      onToast(`已将 ${ok.length} 处孤儿残留${verb}（${formatBytes(freed)}）`);
+      await loadOrphans();
+    } catch (err) {
+      onToast(`清理孤儿残留失败: ${String(err)}`);
+    } finally {
+      setUninstalling(false);
+    }
+  };
+
+  const toggleAllPlanItems = () => {
+    if (!plan) return;
+    const selectable = [
+      plan.app.path,
+      ...plan.leftovers.filter((l) => !l.requires_admin).map((l) => l.path),
+    ];
+    const allChecked = selectable.every((p) => checkedPaths[p]);
+    const next: Record<string, boolean> = {};
+    for (const p of selectable) {
+      next[p] = !allChecked;
+    }
+    setCheckedPaths(next);
+  };
+
+  const selectResetMode = () => {
+    if (!plan) return;
+    // Pearcleaner "App Reset": keep the .app bundle, select only user-space leftovers!
+    const next: Record<string, boolean> = { [plan.app.path]: false };
+    for (const l of plan.leftovers) {
+      next[l.path] = !l.requires_admin;
+    }
+    setCheckedPaths(next);
+    onToast("已切换为「重置模式」：仅勾选配置/缓存残留，保留软件本体");
+  };
+
+  const copyBundleId = async (bid: string) => {
+    try {
+      await navigator.clipboard.writeText(bid);
+      onToast(`已复制 ${bid}`);
+    } catch {
+      onToast("复制失败");
+    }
+  };
+
+  const archBadge = (arch: string) => {
+    if (arch === "Apple Silicon") {
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/25";
+    }
+    if (arch === "Universal") {
+      return "bg-cyan-500/15 text-cyan-300 border-cyan-500/25";
+    }
+    if (arch.startsWith("Intel")) {
+      return "bg-amber-500/15 text-amber-300 border-amber-500/25";
+    }
+    return "bg-slate-500/15 text-slate-400 border-slate-500/25";
+  };
+
+  return (
+    <div className="flex flex-col h-full gap-3 min-h-0">
+      {/* Top Sub-Mode Switcher (Pearcleaner style) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center rounded-lg bg-white/[0.03] border border-white/[0.08] p-0.5 text-xs">
+          <button
+            onClick={() => setMode("installed")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition cursor-pointer ${
+              mode === "installed"
+                ? "bg-cyan-500/20 text-cyan-200 font-medium"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Package className="w-3.5 h-3.5" />
+            已安装软件 {appsData ? `(${appsData.apps.length})` : ""}
+          </button>
+          <button
+            onClick={() => setMode("orphans")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition cursor-pointer ${
+              mode === "orphans"
+                ? "bg-cyan-500/20 text-cyan-200 font-medium"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Ghost className="w-3.5 h-3.5" />
+            孤儿残留
+            {orphans && orphans.items.length > 0 ? ` (${orphans.items.length})` : ""}
+          </button>
+          <button
+            onClick={() => setMode("startup")}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition cursor-pointer ${
+              mode === "startup"
+                ? "bg-cyan-500/20 text-cyan-200 font-medium"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Rocket className="w-3.5 h-3.5" />
+            开机自启与守护项
+            {startup ? ` (${startup.items.length})` : ""}
+          </button>
+        </div>
+
+        {mode === "installed" ? (
+          <div className="flex items-center gap-1.5 text-[11px]">
+            <span className="text-slate-500">排序:</span>
+            {(
+              [
+                { id: "size", label: "体积" },
+                { id: "name", label: "名称" },
+                { id: "recent", label: "最近更新" },
+              ] as const
+            ).map((s) => (
+              <button
+                key={s.id}
+                onClick={() => setSort(s.id)}
+                className={`px-2 py-1 rounded cursor-pointer ${
+                  sort === s.id
+                    ? "bg-white/[0.12] text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            {orphans && (
+              <span className="text-[11px] font-mono text-slate-400">
+                共{" "}
+                <span className="text-amber-300 font-semibold">
+                  {formatBytes(orphans.total_bytes)}
+                </span>{" "}
+                in {(orphans.elapsed_ms / 1000).toFixed(2)}s
+              </span>
+            )}
+            <button
+              onClick={loadOrphans}
+              disabled={loadingOrphans}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingOrphans ? "animate-spin" : ""}`} />
+              重新扫描
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* MODE 1: INSTALLED APPS (Geek + Pearcleaner Split View) */}
+      {mode === "installed" && (
+        <div className="flex flex-1 gap-3 min-h-0">
+          {/* Left Pane */}
+          <div className="w-80 shrink-0 flex flex-col rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden">
+            <div className="p-2.5 border-b border-white/[0.06] flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="搜索应用名、Bundle ID、Intel..."
+                  className="w-full pl-8 pr-2.5 py-1.5 text-xs rounded-lg bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+                />
+              </div>
+              <button
+                title="刷新列表"
+                onClick={loadApps}
+                disabled={loadingList}
+                className="p-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-300 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? "animate-spin" : ""}`} />
+              </button>
+            </div>
+
+            <div className="px-3 py-1.5 text-[10px] font-mono text-slate-500 border-b border-white/[0.05] flex justify-between">
+              <span>{filteredApps.length} 个应用</span>
+              {appsData && (
+                <span>
+                  {formatBytes(appsData.total_size_bytes)} ·{" "}
+                  {(appsData.elapsed_ms / 1000).toFixed(2)}s
+                </span>
+              )}
+            </div>
+
+            {loadingList && !appsData ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
+                <span>扫描 /Applications...</span>
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
+                {filteredApps.map((app) => {
+                  const isSelected = activeApp?.id === app.id;
+                  return (
+                    <button
+                      key={app.id}
+                      onClick={() => inspectApp(app)}
+                      className={`w-full text-left px-3 py-2.5 flex items-center justify-between gap-2 transition cursor-pointer ${
+                        isSelected
+                          ? "bg-cyan-500/[0.12] border-l-2 border-cyan-400"
+                          : "hover:bg-white/[0.035]"
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-100 truncate flex items-center gap-1.5">
+                          {app.running && (
+                            <span
+                              title="正在运行"
+                              className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                            />
+                          )}
+                          <span className="truncate">{app.name}</span>
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5 flex items-center gap-1.5">
+                          <span>{app.arch === "Apple Silicon" ? "ARM" : app.arch}</span>
+                          {app.version && <span>· v{app.version}</span>}
+                        </div>
+                      </div>
+                      <span className="text-xs font-mono tabular-nums text-slate-300 shrink-0">
+                        {formatBytes(app.size_bytes)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Right Pane: Uninstall Plan */}
+          <div className="flex-1 min-w-0 flex flex-col rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden">
+            {!activeApp ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-slate-500">
+                <Package className="w-9 h-9 text-slate-600 mb-3" />
+                <div className="text-sm font-medium text-slate-300">
+                  Geek + Pearcleaner 级深度卸载
+                </div>
+                <p className="text-xs text-slate-500 mt-1 max-w-md leading-relaxed">
+                  点击左侧任意软件，秒扫 17 处系统与用户残留路径（App Support、Caches、Preferences、Containers、LaunchAgents 等），支持「自动退出后彻底卸载」或「仅重置数据保留软件」。
+                </p>
+              </div>
+            ) : loadingPlan ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
+                <span>正在深度扫描 {activeApp.name} 的 17 处残留路径...</span>
+              </div>
+            ) : plan ? (
+              <>
+                <div className="p-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3 bg-white/[0.015]">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-base font-semibold text-white truncate">
+                        {plan.app.name}
+                      </h2>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${archBadge(
+                          plan.app.arch
+                        )}`}
+                      >
+                        {plan.app.arch}
+                      </span>
+                      {plan.app.running && (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                          运行中 ({plan.app.running_pids.length} 进程)
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 mt-1 flex items-center gap-2">
+                      <span className="truncate">
+                        {plan.app.bundle_id ?? plan.app.path}
+                      </span>
+                      {plan.app.bundle_id && (
+                        <button
+                          title="复制 Bundle ID"
+                          onClick={() => copyBundleId(plan.app.bundle_id!)}
+                          className="text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                        >
+                          <Copy className="w-3 h-3" />
+                        </button>
+                      )}
+                      <span className="shrink-0">
+                        · {plan.leftovers.length} 处残留 · 共{" "}
+                        <span className="text-amber-200">{formatBytes(plan.total_size_bytes)}</span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      onClick={toggleAllPlanItems}
+                      className="px-2 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-300 transition cursor-pointer"
+                    >
+                      全选/反选
+                    </button>
+                    <button
+                      onClick={selectResetMode}
+                      title="Pearcleaner App Reset：保留 App 本体，只清除配置和缓存残留"
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 transition cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      重置数据
+                    </button>
+                    <button
+                      onClick={() => executeUninstall(false, false)}
+                      disabled={selectedTargets.length === 0 || uninstalling}
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 transition cursor-pointer disabled:opacity-40"
+                    >
+                      {uninstalling ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      {plan.app.running ? "退出并进废纸篓" : "移入废纸篓"} (
+                      {formatBytes(selectedTotalBytes)})
+                    </button>
+                    <button
+                      onClick={() => executeUninstall(false, true)}
+                      disabled={selectedTargets.length === 0 || uninstalling}
+                      title="直接彻底删除并立即释放硬盘空间"
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-40 ${
+                        confirmKey === "app_perm"
+                          ? "bg-rose-600 text-white border-rose-400 animate-pulse"
+                          : "bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/40 text-rose-200"
+                      }`}
+                    >
+                      <Flame className="w-3.5 h-3.5" />
+                      {confirmKey === "app_perm" ? "确认彻底删除?" : "彻底清除"}
+                    </button>
+                    {plan.app.running && (
+                      <button
+                        title="Geek 强力模式：SIGKILL 强制结束进程后立刻卸载"
+                        onClick={() => executeUninstall(true, false)}
+                        disabled={selectedTargets.length === 0 || uninstalling}
+                        className="p-1.5 rounded-lg bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-200 cursor-pointer disabled:opacity-40"
+                      >
+                        <Skull className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Bundle + Leftovers table */}
+                <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
+                  <div
+                    onClick={() =>
+                      setCheckedPaths((p) => ({
+                        ...p,
+                        [plan.app.path]: !p[plan.app.path],
+                      }))
+                    }
+                    className={`grid grid-cols-[34px_1fr_112px_92px_36px] items-center px-4 py-3 text-xs cursor-pointer transition ${
+                      checkedPaths[plan.app.path]
+                        ? "bg-rose-500/[0.07]"
+                        : "hover:bg-white/[0.03]"
+                    }`}
+                  >
+                    <div>
+                      <span
+                        className={`w-4 h-4 rounded flex items-center justify-center border ${
+                          checkedPaths[plan.app.path]
+                            ? "bg-rose-500 border-rose-400 text-white"
+                            : "border-white/20 bg-white/[0.03]"
+                        }`}
+                      >
+                        {checkedPaths[plan.app.path] && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                    </div>
+                    <div className="min-w-0 pr-3">
+                      <div className="font-semibold text-white truncate">{plan.app.name}.app</div>
+                      <div className="text-[10px] font-mono text-slate-500 truncate">
+                        {plan.app.path}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-[10px] px-1.5 py-0.5 rounded border bg-cyan-500/15 text-cyan-300 border-cyan-500/30 font-mono">
+                        应用本体
+                      </span>
+                    </div>
+                    <div className="text-right font-mono tabular-nums font-semibold text-white">
+                      {formatBytes(plan.app.size_bytes)}
+                    </div>
+                    <div
+                      className="flex justify-end"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        title="在 Finder 中显示"
+                        onClick={() => onRevealPath(plan.app.path)}
+                        className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {plan.leftovers.length === 0 ? (
+                    <div className="px-4 py-8 text-center text-xs text-slate-500">
+                      未发现该软件的额外残留文件（非常干净）。
+                    </div>
+                  ) : (
+                    plan.leftovers.map((l) => {
+                      const checked = !!checkedPaths[l.path];
+                      return (
+                        <div
+                          key={l.path}
+                          onClick={() =>
+                            !l.requires_admin &&
+                            setCheckedPaths((p) => ({ ...p, [l.path]: !p[l.path] }))
+                          }
+                          className={`grid grid-cols-[34px_1fr_112px_92px_36px] items-center px-4 py-2.5 text-xs transition ${
+                            l.requires_admin
+                              ? "opacity-75"
+                              : checked
+                                ? "bg-amber-500/[0.06] cursor-pointer"
+                                : "hover:bg-white/[0.03] cursor-pointer"
+                          }`}
+                        >
+                          <div>
+                            {l.requires_admin ? (
+                              <span title="系统级目录 /Library，请在 Finder 中手动确认清理">
+                                <ShieldAlert className="w-4 h-4 text-amber-400" />
+                              </span>
+                            ) : (
+                              <span
+                                className={`w-4 h-4 rounded flex items-center justify-center border ${
+                                  checked
+                                    ? "bg-cyan-500 border-cyan-400 text-slate-950"
+                                    : "border-white/20 bg-white/[0.03]"
+                                }`}
+                              >
+                                {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 pr-3">
+                            <div className="text-slate-200 truncate">{l.name}</div>
+                            <div className="text-[10px] font-mono text-slate-500 truncate">
+                              {l.path}
+                            </div>
+                          </div>
+                          <div>
+                            <span
+                              className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
+                                l.requires_admin
+                                  ? "bg-rose-500/15 text-rose-300 border-rose-500/25"
+                                  : "bg-amber-500/15 text-amber-300 border-amber-500/25"
+                              }`}
+                            >
+                              {l.kind}
+                            </span>
+                          </div>
+                          <div className="text-right font-mono tabular-nums text-slate-300">
+                            {formatBytes(l.size_bytes)}
+                          </div>
+                          <div
+                            className="flex justify-end"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              title="在 Finder 中显示"
+                              onClick={() => onRevealPath(l.path)}
+                              className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            ) : null}
+          </div>
+        </div>
+      )}
+
+      {/* MODE 2: ORPHANED LEFTOVERS (with Shift-range, Drag-Paint, Invert, Trash & Permanent Clean!) */}
+      {mode === "orphans" && (
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-4 py-2.5 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="relative">
+                <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={orphanSearch}
+                  onChange={(e) => setOrphanSearch(e.target.value)}
+                  placeholder="筛残留名称..."
+                  className="w-36 pl-6 pr-2 py-1 text-[11px] rounded-lg bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+                />
+              </div>
+              <span className="text-slate-400 truncate hidden lg:inline">
+                已排除 Apple 系统与常用开发工具链 · 支持 Shift 连选与拖动刷选
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                onClick={orphanSel.invert}
+                disabled={visibleOrphans.length === 0}
+                className="px-2 py-1.5 rounded-lg text-[11px] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-slate-300 cursor-pointer disabled:opacity-40"
+              >
+                反选
+              </button>
+              <button
+                onClick={() => handleTrashOrphans(false)}
+                disabled={selectedOrphanItems.length === 0 || uninstalling}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 cursor-pointer disabled:opacity-40"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                移入废纸篓
+                {selectedOrphanBytes > 0 ? ` (${formatBytes(selectedOrphanBytes)})` : ""}
+              </button>
+              <button
+                onClick={() => handleTrashOrphans(true)}
+                disabled={selectedOrphanItems.length === 0 || uninstalling}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer disabled:opacity-40 ${
+                  confirmKey === "orphan_perm"
+                    ? "bg-rose-600 text-white border-rose-400 animate-pulse"
+                    : "bg-rose-500/20 hover:bg-rose-500/30 border-rose-500/40 text-rose-200"
+                }`}
+              >
+                <Flame className="w-3.5 h-3.5" />
+                {confirmKey === "orphan_perm"
+                  ? `确认彻底清除 (${formatBytes(selectedOrphanBytes)})?`
+                  : "彻底清除"}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
+            <div className="grid grid-cols-[34px_1fr_104px_60px_92px_38px] items-center px-4 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  title={orphanSel.allSelected ? "取消全选" : "全选"}
+                  onClick={orphanSel.toggleAll}
+                  disabled={visibleOrphans.length === 0}
+                  className={`w-4 h-4 rounded flex items-center justify-center border transition cursor-pointer disabled:opacity-30 ${
+                    orphanSel.allSelected || orphanSel.someSelected
+                      ? "bg-cyan-500 border-cyan-400 text-slate-950"
+                      : "border-white/25 bg-white/[0.04] hover:border-white/50"
+                  }`}
+                >
+                  {orphanSel.allSelected ? (
+                    <Check className="w-3 h-3 stroke-[3]" />
+                  ) : orphanSel.someSelected ? (
+                    <Minus className="w-3 h-3 stroke-[3]" />
+                  ) : null}
+                </button>
+              </div>
+              <span>
+                孤儿残留目录 (已选 {orphanSel.selectedCount}/{visibleOrphans.length})
+              </span>
+              <span>位置</span>
+              <span className="text-right">未动</span>
+              <span className="text-right">大小</span>
+              <span />
+            </div>
+
+            {loadingOrphans ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
+                <span>比对全部已安装软件，定位孤儿残留中...</span>
+              </div>
+            ) : visibleOrphans.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
+                没有匹配的孤儿残留！
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
+                {visibleOrphans.map((o, idx) => {
+                  const checked = orphanSel.isSelected(o.path);
+                  return (
+                    <div
+                      key={o.path}
+                      onClick={(e) => orphanSel.handleClick(idx, o.path, e)}
+                      onMouseEnter={() => orphanSel.handlePaintEnter(idx)}
+                      className={`grid grid-cols-[34px_1fr_104px_60px_92px_38px] items-center px-4 py-2.5 text-xs cursor-pointer transition ${
+                        checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.035]"
+                      }`}
+                    >
+                      <div
+                        onMouseDown={(e) => orphanSel.handlePaintStart(idx, o.path, e)}
+                        className="py-1 pr-2"
+                      >
+                        <span
+                          className={`w-4 h-4 rounded flex items-center justify-center border ${
+                            checked
+                              ? "bg-cyan-500 border-cyan-400 text-slate-950"
+                              : "border-white/20 bg-white/[0.03]"
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                        </span>
+                      </div>
+                      <div className="min-w-0 pr-3">
+                        <div className="font-medium text-slate-100 truncate">{o.name}</div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                          {o.path}
+                        </div>
+                      </div>
+                      <div>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded border bg-violet-500/15 text-violet-300 border-violet-500/25 font-mono">
+                          {o.kind}
+                        </span>
+                      </div>
+                      <div className="text-right font-mono text-[11px] text-slate-500">
+                        {o.modified_days_ago !== null ? `${o.modified_days_ago}d` : "-"}
+                      </div>
+                      <div className="text-right font-mono tabular-nums font-medium text-amber-200">
+                        {formatBytes(o.size_bytes)}
+                      </div>
+                      <div
+                        className="flex justify-end"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          title="在 Finder 中显示"
+                          onClick={() => onRevealPath(o.path)}
+                          className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {/* MODE 3: STARTUP ITEMS & LAUNCH AGENTS MANAGER */}
+      {mode === "startup" && (
+        <div className="flex-1 min-h-0 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-white/[0.025] px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3 h-3 text-slate-500 absolute left-2 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={startupSearch}
+                  onChange={(e) => setStartupSearch(e.target.value)}
+                  placeholder="搜索自启项或程序路径..."
+                  className="w-44 pl-6 pr-2 py-1 text-[11px] rounded-lg bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+                />
+              </div>
+              <div className="flex items-center gap-1 text-[11px]">
+                {(
+                  [
+                    { id: "all", label: `全部 (${startup?.items.length ?? 0})` },
+                    { id: "orphan", label: `失效孤儿 (${startup?.orphan_count ?? 0})` },
+                    { id: "running", label: `运行中 (${startup?.running_count ?? 0})` },
+                    { id: "user", label: "用户级 (可直接控制)" },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setStartupFilter(f.id)}
+                    className={`px-2 py-1 rounded cursor-pointer ${
+                      startupFilter === f.id
+                        ? "bg-white/[0.12] text-white font-medium"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              onClick={loadStartup}
+              disabled={loadingStartup}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingStartup ? "animate-spin" : ""}`} />
+              刷新
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
+            <div className="grid grid-cols-[1fr_92px_94px_124px] px-4 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
+              <span>自启项 / 后台守护程序</span>
+              <span>层级</span>
+              <span>状态</span>
+              <span className="text-right">操作</span>
+            </div>
+
+            {loadingStartup && !startup ? (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
+                <span>扫描 LaunchAgents 与 LaunchDaemons...</span>
+              </div>
+            ) : visibleStartup.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
+                当前筛选下没有开机自启项。
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
+                {visibleStartup.map((item) => {
+                  const busy = busyStartupId === item.id;
+                  const scopeLabel =
+                    item.scope === "user_agent"
+                      ? "用户 Agent"
+                      : item.scope === "system_agent"
+                        ? "系统 Agent"
+                        : "系统 Daemon";
+                  return (
+                    <div
+                      key={item.id}
+                      className="grid grid-cols-[1fr_92px_94px_124px] items-center px-4 py-2.5 text-xs hover:bg-white/[0.035] transition"
+                    >
+                      <div className="min-w-0 pr-3">
+                        <div className="font-medium text-slate-100 truncate flex items-center gap-2">
+                          <span className="truncate">{item.name}</span>
+                          {item.keep_alive && (
+                            <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
+                              KeepAlive
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                          {item.program ?? item.plist_path}
+                        </div>
+                      </div>
+
+                      <div>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
+                            item.can_manage
+                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/25"
+                              : "bg-slate-500/15 text-slate-400 border-slate-500/25"
+                          }`}
+                        >
+                          {scopeLabel}
+                        </span>
+                      </div>
+
+                      <div>
+                        {item.is_orphan ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-300 border-rose-500/30 font-mono">
+                            失效孤儿
+                          </span>
+                        ) : item.pid !== null ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-mono">
+                            运行 #{item.pid}
+                          </span>
+                        ) : item.disabled ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-slate-500/15 text-slate-500 border-slate-500/25 font-mono">
+                            已禁用
+                          </span>
+                        ) : item.loaded ? (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/30 font-mono">
+                            已加载
+                          </span>
+                        ) : (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-white/[0.04] text-slate-400 border-white/[0.08] font-mono">
+                            待机
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          title="在 Finder 中定位 plist"
+                          onClick={() => onRevealPath(item.plist_path)}
+                          className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                        {item.can_manage && (
+                          <>
+                            <button
+                              title={item.disabled || !item.loaded ? "启用此自启项" : "禁用此自启项"}
+                              disabled={busy}
+                              onClick={() => handleToggleStartup(item)}
+                              className={`p-1 rounded transition cursor-pointer ${
+                                item.disabled || !item.loaded
+                                  ? "hover:bg-emerald-500/20 text-slate-400 hover:text-emerald-300"
+                                  : "hover:bg-amber-500/20 text-emerald-400 hover:text-amber-300"
+                              }`}
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              title="卸载并移入废纸篓"
+                              disabled={busy}
+                              onClick={() => handleTrashStartup(item)}
+                              className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

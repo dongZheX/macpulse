@@ -1,0 +1,16 @@
+[package]
+name = "macpulse-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "macpulse"
+path = "src/main.rs"
+
+[dependencies]
+macpulse-core = { path = "../macpulse-core" }
+clap = { version = "4", features = ["derive"] }
+colored = "3"
+crossterm = "0.28"
+serde_json.workspace = true

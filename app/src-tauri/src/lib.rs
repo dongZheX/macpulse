@@ -1,0 +1,661 @@
+use macpulse_core::{
+    MacPulseEngine,
+    apps::{
+        AppUninstallPlan, InstalledAppsResult, OrphanScanResult, UninstallItemResult,
+        inspect_app_uninstall, list_installed_apps, scan_orphaned_leftovers,
+        uninstall_paths_with_options,
+    },
+    disk::{
+        CleanScanResult, DiskInsightsResult, DiskScanResult, DuplicateScanResult,
+        FragmentedDirsResult, InspectedChild, LargeFilesResult, TrashItemResult, empty_user_trash,
+        expand_tilde, find_duplicate_files, has_full_disk_access, home_dir, inspect_dir_children,
+        permanent_delete_paths, scan_cleanable, scan_directory, scan_disk_insights,
+        scan_fragmented_dirs, scan_large_files, trash_paths, trash_size_bytes,
+    },
+    ports::{OutboundConn, PortEntry},
+    power::SleepGuardStatus,
+    process::{KillResult, ProcessSnapshot, ProcessSort},
+    startup::{
+        StartupScanResult, list_startup_items, set_user_startup_enabled, trash_user_startup_item,
+    },
+    system::SystemSnapshot,
+    tools::{
+        ToolboxState, clear_clipboard, flush_dns_cache, get_toolbox_state, is_lid_sleep_disabled,
+        set_lid_sleep_disabled, set_screenshot_format, set_screenshot_no_shadow,
+        set_show_desktop_icons, set_show_hidden_files, sleep_display_now,
+    },
+};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::{
+    AppHandle, Emitter, Manager, State, WindowEvent,
+    image::Image,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+struct EngineState {
+    engine: Mutex<MacPulseEngine>,
+}
+
+#[tauri::command]
+fn get_system_snapshot(state: State<'_, EngineState>) -> Result<SystemSnapshot, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(eng.system_snapshot())
+}
+
+#[tauri::command]
+fn get_process_snapshot(
+    state: State<'_, EngineState>,
+    sort: Option<String>,
+    filter: Option<String>,
+) -> Result<ProcessSnapshot, String> {
+    let sort_mode = match sort.as_deref() {
+        Some("memory") | Some("mem") => ProcessSort::Memory,
+        Some("name") => ProcessSort::Name,
+        Some("count") => ProcessSort::Count,
+        _ => ProcessSort::Cpu,
+    };
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(eng.process_snapshot(sort_mode, filter.as_deref()))
+}
+
+#[tauri::command]
+fn get_listening_ports(
+    state: State<'_, EngineState>,
+    filter: Option<String>,
+) -> Result<Vec<PortEntry>, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    eng.listening_ports(filter.as_deref())
+}
+
+#[tauri::command]
+fn get_outbound_connections(
+    state: State<'_, EngineState>,
+    filter: Option<String>,
+) -> Result<Vec<OutboundConn>, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    eng.outbound_connections(filter.as_deref())
+}
+
+#[tauri::command]
+fn kill_pid(state: State<'_, EngineState>, pid: u32, force: bool) -> Result<KillResult, String> {
+    let eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(eng.kill_pid(pid, force))
+}
+
+#[tauri::command]
+fn kill_pids(
+    state: State<'_, EngineState>,
+    pids: Vec<u32>,
+    force: bool,
+) -> Result<Vec<KillResult>, String> {
+    let eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(eng.kill_pids(&pids, force))
+}
+
+#[tauri::command]
+fn kill_port(
+    state: State<'_, EngineState>,
+    port: u16,
+    force: bool,
+) -> Result<Vec<KillResult>, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    eng.kill_port(port, force)
+}
+
+#[tauri::command]
+fn get_sleep_guard_status(state: State<'_, EngineState>) -> Result<SleepGuardStatus, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    Ok(eng.sleep_guard_status())
+}
+
+#[tauri::command]
+fn toggle_sleep_guard(
+    state: State<'_, EngineState>,
+    duration_secs: Option<u64>,
+) -> Result<SleepGuardStatus, String> {
+    let mut eng = state
+        .engine
+        .lock()
+        .map_err(|_| "Engine lock poisoned".to_string())?;
+    eng.toggle_sleep_guard(duration_secs)
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("Only http/https URLs are allowed".to_string());
+    }
+    Command::new("/usr/bin/open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_in_finder(path: String) -> Result<(), String> {
+    let expanded = expand_tilde(&path);
+    Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(&expanded)
+        .spawn()
+        .map_err(|e| format!("Failed to reveal path: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn scan_disk_cmd(
+    path: String,
+    max_depth: Option<usize>,
+    max_children: Option<usize>,
+) -> Result<DiskScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        scan_directory(&expanded, max_depth.unwrap_or(3), max_children.unwrap_or(30))
+    })
+    .await
+    .map_err(|e| format!("Disk scan task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_cleanable_cmd(min_mb: Option<u64>) -> Result<CleanScanResult, String> {
+    let min_bytes = min_mb.unwrap_or(10) * 1024 * 1024;
+    tauri::async_runtime::spawn_blocking(move || scan_cleanable(min_bytes))
+        .await
+        .map_err(|e| format!("Cleaner scan task failed: {e}"))
+}
+
+#[tauri::command]
+async fn trash_paths_cmd(
+    paths: Vec<String>,
+    permanent: Option<bool>,
+) -> Result<Vec<TrashItemResult>, String> {
+    let perm = permanent.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if perm {
+            permanent_delete_paths(&paths)
+        } else {
+            trash_paths(&paths)
+        }
+    })
+    .await
+    .map_err(|e| format!("Clean task failed: {e}"))
+}
+
+#[tauri::command]
+async fn get_trash_size_cmd() -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(trash_size_bytes)
+        .await
+        .map_err(|e| format!("Trash size failed: {e}"))
+}
+
+#[tauri::command]
+async fn empty_trash_cmd() -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(empty_user_trash)
+        .await
+        .map_err(|e| format!("Empty trash failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_large_files_cmd(
+    path: String,
+    min_mb: Option<u64>,
+    older_days: Option<u64>,
+    include_library: Option<bool>,
+) -> Result<LargeFilesResult, String> {
+    let min_bytes = min_mb.unwrap_or(50) * 1024 * 1024;
+    let inc_lib = include_library.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        scan_large_files(&expanded, min_bytes, older_days, 120, inc_lib)
+    })
+    .await
+    .map_err(|e| format!("Large files scan failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_fragmented_dirs_cmd(
+    path: String,
+    min_files: Option<u64>,
+    max_kb: Option<u64>,
+    include_library: Option<bool>,
+) -> Result<FragmentedDirsResult, String> {
+    let min_f = min_files.unwrap_or(300);
+    let max_b = max_kb.unwrap_or(64) * 1024;
+    let inc_lib = include_library.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        scan_fragmented_dirs(&expanded, min_f, max_b, 80, inc_lib)
+    })
+    .await
+    .map_err(|e| format!("Fragmented dirs scan failed: {e}"))?
+}
+
+#[tauri::command]
+async fn inspect_dir_children_cmd(
+    path: String,
+    limit: Option<usize>,
+) -> Result<Vec<InspectedChild>, String> {
+    let lim = limit.unwrap_or(20);
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        inspect_dir_children(&expanded, lim)
+    })
+    .await
+    .map_err(|e| format!("Inspect dir failed: {e}"))?
+}
+
+#[tauri::command]
+fn check_full_disk_access_cmd() -> bool {
+    has_full_disk_access()
+}
+
+#[tauri::command]
+fn open_full_disk_access_settings() -> Result<(), String> {
+    Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+        .spawn()
+        .map_err(|e| format!("Failed to open System Settings: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_self_bundle_path() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        // Walk up from `.../MacPulse.app/Contents/MacOS/macpulse-app` to `.../MacPulse.app`
+        for anc in exe.ancestors() {
+            if anc
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".app"))
+            {
+                return anc.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "/Applications/MacPulse.app".to_string()
+}
+
+#[tauri::command]
+fn restart_app_cmd(app: AppHandle) {
+    app.restart();
+}
+
+#[tauri::command]
+async fn get_toolbox_state_cmd() -> Result<ToolboxState, String> {
+    tauri::async_runtime::spawn_blocking(get_toolbox_state)
+        .await
+        .map_err(|e| format!("Failed to read toolbox state: {e}"))
+}
+
+#[tauri::command]
+async fn set_lid_sleep_disabled_cmd(disable_sleep: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_lid_sleep_disabled(disable_sleep))
+        .await
+        .map_err(|e| format!("Failed to toggle closed-lid awake: {e}"))?
+}
+
+#[tauri::command]
+async fn sleep_display_now_cmd() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(sleep_display_now)
+        .await
+        .map_err(|e| format!("Failed to sleep display: {e}"))?
+}
+
+#[tauri::command]
+async fn set_show_hidden_files_cmd(show: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_show_hidden_files(show))
+        .await
+        .map_err(|e| format!("Failed to toggle hidden files: {e}"))?
+}
+
+#[tauri::command]
+async fn set_show_desktop_icons_cmd(show: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_show_desktop_icons(show))
+        .await
+        .map_err(|e| format!("Failed to toggle desktop icons: {e}"))?
+}
+
+#[tauri::command]
+async fn set_screenshot_format_cmd(format: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || set_screenshot_format(&format))
+        .await
+        .map_err(|e| format!("Failed to set screenshot format: {e}"))?
+}
+
+#[tauri::command]
+async fn set_screenshot_no_shadow_cmd(disable_shadow: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || set_screenshot_no_shadow(disable_shadow))
+        .await
+        .map_err(|e| format!("Failed to toggle screenshot shadow: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_clipboard_cmd() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(clear_clipboard)
+        .await
+        .map_err(|e| format!("Failed to clear clipboard: {e}"))?
+}
+
+#[tauri::command]
+async fn flush_dns_cache_cmd() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(flush_dns_cache)
+        .await
+        .map_err(|e| format!("Failed to flush DNS: {e}"))?
+}
+
+#[tauri::command]
+async fn find_duplicate_files_cmd(
+    path: String,
+    min_mb: Option<u64>,
+    include_library: Option<bool>,
+) -> Result<DuplicateScanResult, String> {
+    let min_bytes = min_mb.unwrap_or(5) * 1024 * 1024;
+    let inc_lib = include_library.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        find_duplicate_files(&expanded, min_bytes, inc_lib, 120)
+    })
+    .await
+    .map_err(|e| format!("Duplicate scan failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_startup_items_cmd() -> Result<StartupScanResult, String> {
+    tauri::async_runtime::spawn_blocking(list_startup_items)
+        .await
+        .map_err(|e| format!("Startup scan failed: {e}"))
+}
+
+#[tauri::command]
+async fn set_user_startup_enabled_cmd(plist_path: String, enable: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_user_startup_enabled(&plist_path, enable))
+        .await
+        .map_err(|e| format!("Startup toggle failed: {e}"))?
+}
+
+#[tauri::command]
+async fn trash_user_startup_item_cmd(plist_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || trash_user_startup_item(&plist_path))
+        .await
+        .map_err(|e| format!("Startup trash failed: {e}"))?
+}
+
+fn insights_cache_path() -> std::path::PathBuf {
+    home_dir().join("Library/Caches/dev.macpulse.desktop/insights_cache.json")
+}
+
+#[tauri::command]
+fn load_cached_insights_cmd() -> Option<DiskInsightsResult> {
+    let raw = std::fs::read_to_string(insights_cache_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[tauri::command]
+async fn scan_disk_insights_cmd(
+    path: String,
+    min_large_mb: Option<u64>,
+    min_tiny_files: Option<u64>,
+    max_tiny_kb: Option<u64>,
+    include_library: Option<bool>,
+) -> Result<DiskInsightsResult, String> {
+    let min_large = min_large_mb.unwrap_or(50) * 1024 * 1024;
+    let min_tiny = min_tiny_files.unwrap_or(300);
+    let max_tiny = max_tiny_kb.unwrap_or(64) * 1024;
+    let inc_lib = include_library.unwrap_or(false);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&path);
+        scan_disk_insights(&expanded, min_large, min_tiny, max_tiny, inc_lib)
+    })
+    .await
+    .map_err(|e| format!("Unified disk scan failed: {e}"))??;
+
+    // Persist compact index cache so next launch opens in < 20ms (Everything-style instant UX).
+    let cache_p = insights_cache_path();
+    if let Some(parent) = cache_p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&res) {
+        let _ = std::fs::write(cache_p, json);
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+async fn list_installed_apps_cmd() -> Result<InstalledAppsResult, String> {
+    tauri::async_runtime::spawn_blocking(list_installed_apps)
+        .await
+        .map_err(|e| format!("Failed to list apps: {e}"))
+}
+
+#[tauri::command]
+async fn inspect_app_uninstall_cmd(app_path: String) -> Result<AppUninstallPlan, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let expanded = expand_tilde(&app_path);
+        inspect_app_uninstall(&expanded)
+    })
+    .await
+    .map_err(|e| format!("Failed to inspect app: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_orphaned_leftovers_cmd(min_mb: Option<u64>) -> Result<OrphanScanResult, String> {
+    let min_bytes = min_mb.unwrap_or(5) * 1024 * 1024;
+    tauri::async_runtime::spawn_blocking(move || scan_orphaned_leftovers(min_bytes))
+        .await
+        .map_err(|e| format!("Orphan scan failed: {e}"))
+}
+
+#[tauri::command]
+async fn uninstall_paths_cmd(
+    paths: Vec<String>,
+    quit_pids: Option<Vec<u32>>,
+    force_quit: Option<bool>,
+    permanent: Option<bool>,
+) -> Result<Vec<UninstallItemResult>, String> {
+    let pids = quit_pids.unwrap_or_default();
+    let force = force_quit.unwrap_or(false);
+    let perm = permanent.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstall_paths_with_options(&paths, &pids, force, perm)
+    })
+    .await
+    .map_err(|e| format!("Uninstall task failed: {e}"))
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let _ = window.emit("macpulse-visibility", true);
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(EngineState {
+            engine: Mutex::new(MacPulseEngine::new()),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_system_snapshot,
+            get_process_snapshot,
+            get_listening_ports,
+            get_outbound_connections,
+            kill_pid,
+            kill_pids,
+            kill_port,
+            get_sleep_guard_status,
+            toggle_sleep_guard,
+            open_url,
+            reveal_in_finder,
+            scan_disk_cmd,
+            scan_cleanable_cmd,
+            trash_paths_cmd,
+            get_trash_size_cmd,
+            empty_trash_cmd,
+            scan_large_files_cmd,
+            scan_fragmented_dirs_cmd,
+            inspect_dir_children_cmd,
+            check_full_disk_access_cmd,
+            open_full_disk_access_settings,
+            get_self_bundle_path,
+            restart_app_cmd,
+            load_cached_insights_cmd,
+            scan_disk_insights_cmd,
+            list_installed_apps_cmd,
+            inspect_app_uninstall_cmd,
+            scan_orphaned_leftovers_cmd,
+            uninstall_paths_cmd,
+            get_toolbox_state_cmd,
+            set_lid_sleep_disabled_cmd,
+            sleep_display_now_cmd,
+            set_show_hidden_files_cmd,
+            set_show_desktop_icons_cmd,
+            set_screenshot_format_cmd,
+            set_screenshot_no_shadow_cmd,
+            clear_clipboard_cmd,
+            flush_dns_cache_cmd,
+            find_duplicate_files_cmd,
+            list_startup_items_cmd,
+            set_user_startup_enabled_cmd,
+            trash_user_startup_item_cmd,
+        ])
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show", "Open MacPulse", true, None::<&str>)?;
+            let awake_item = MenuItem::with_id(
+                app,
+                "toggle_awake",
+                "Toggle Sleep Guard",
+                true,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit MacPulse", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &awake_item, &sep, &quit_item])?;
+
+            let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+
+            let _tray = TrayIconBuilder::with_id("macpulse-tray")
+                .icon_templated(tray_icon)
+                .title(" MacPulse")
+                .tooltip("MacPulse — System & Developer Console")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "toggle_awake" => {
+                        let state = app.state::<EngineState>();
+                        if let Ok(mut eng) = state.engine.lock() {
+                            let _ = eng.toggle_sleep_guard(None);
+                        }
+                    }
+                    "quit" => {
+                        let state = app.state::<EngineState>();
+                        if let Ok(mut eng) = state.engine.lock() {
+                            let _ = eng.set_sleep_guard(false, None);
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // Ultra-lightweight background updater for the macOS menu bar title (runs every 3s).
+            // Uses `tray_vitals()` (CPU + Memory only, zero disk/network/sysctl subprocess overhead).
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut tick: u32 = 0;
+                let mut lid_disabled = is_lid_sleep_disabled();
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    tick = tick.wrapping_add(1);
+                    if tick % 5 == 0 {
+                        lid_disabled = is_lid_sleep_disabled();
+                    }
+                    let (cpu_pct, mem_pct, awake) = {
+                        let state = handle.state::<EngineState>();
+                        match state.engine.lock() {
+                            Ok(mut eng) => eng.tray_vitals(),
+                            Err(_) => continue,
+                        }
+                    };
+                    if let Some(tray) = handle.tray_by_id("macpulse-tray") {
+                        let badge = if lid_disabled {
+                            " ⚡"
+                        } else if awake {
+                            " ☕"
+                        } else {
+                            ""
+                        };
+                        let title = format!(" {:.0}% · {:.0}%{badge}", cpu_pct, mem_pct);
+                        let _ = tray.set_title(Some(&title));
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Keep running cleanly in the macOS Menu Bar when closing the main window,
+            // and notify the WebView to pause all polling timers (0% WebView idle CPU).
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.emit("macpulse-visibility", false);
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building MacPulse")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app_handle);
+            }
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<EngineState>();
+                if let Ok(mut eng) = state.engine.lock() {
+                    let _ = eng.set_sleep_guard(false, None);
+                }
+            }
+        });
+}
