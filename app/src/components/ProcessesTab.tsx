@@ -1,16 +1,48 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
   Play,
   Search,
+  Shield,
   Skull,
   Snowflake,
   XCircle,
 } from "lucide-react";
 import { AppGroup, ProcessCategory, ProcessSnapshot } from "../types";
 import { formatBytes } from "../format";
+
+const PROTECTED_CORE_PROCS = new Set([
+  "kernel_task",
+  "launchd",
+  "windowserver",
+  "loginwindow",
+  "finder",
+  "dock",
+  "systemuiserver",
+  "controlcenter",
+  "coreaudiod",
+  "securityagent",
+  "authd",
+  "opendirectoryd",
+  "mds",
+  "mds_stores",
+  "diskarbitrationd",
+  "powerd",
+  "bluetoothd",
+  "configd",
+  "fseventsd",
+  "mdnsresponder",
+  "sshd",
+  "cupsd",
+  "macpulse",
+  "macpulse-app",
+]);
+
+function isProtectedCoreName(name: string): boolean {
+  return PROTECTED_CORE_PROCS.has(name.trim().toLowerCase());
+}
 
 interface ProcessesTabProps {
   snapshot: ProcessSnapshot | null;
@@ -39,6 +71,22 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
 }) => {
   const [category, setCategory] = useState<"all" | ProcessCategory>("all");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [confirmAction, setConfirmAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    const t = setTimeout(() => setConfirmAction(null), 3500);
+    return () => clearTimeout(t);
+  }, [confirmAction]);
+
+  const guardedAction = (key: string, needsConfirm: boolean, run: () => void) => {
+    if (!needsConfirm || confirmAction === key) {
+      setConfirmAction(null);
+      run();
+    } else {
+      setConfirmAction(key);
+    }
+  };
 
   const groups = (snapshot?.groups ?? []).filter(
     (g) => category === "all" || g.category === category
@@ -212,39 +260,90 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                         <FolderOpen className="w-3.5 h-3.5" />
                       </button>
                     )}
-                    <button
-                      title={
-                        g.is_frozen
-                          ? `恢复运行 ${g.name} (SIGCONT)`
-                          : `冻结 ${g.name} 使其 CPU 归零且保留现场 (SIGSTOP)`
-                      }
-                      onClick={() => onFreezeGroup(g, !g.is_frozen)}
-                      className={`p-1 rounded transition cursor-pointer ${
-                        g.is_frozen
-                          ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
-                          : "hover:bg-sky-500/20 text-slate-400 hover:text-sky-300"
-                      }`}
-                    >
-                      {g.is_frozen ? (
-                        <Play className="w-3.5 h-3.5" />
-                      ) : (
-                        <Snowflake className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <button
-                      title={`Terminate ${g.name} (SIGTERM)`}
-                      onClick={() => onKillGroup(g, false)}
-                      className="p-1 rounded hover:bg-amber-500/20 text-slate-400 hover:text-amber-300 transition cursor-pointer"
-                    >
-                      <XCircle className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      title={`Force Kill ${g.name} (SIGKILL)`}
-                      onClick={() => onKillGroup(g, true)}
-                      className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer"
-                    >
-                      <Skull className="w-3.5 h-3.5" />
-                    </button>
+                    {isProtectedCoreName(g.name) ? (
+                      <span
+                        title="受保护的 macOS 核心系统进程（已禁止结束或冻结）"
+                        className="p-1 text-emerald-400/70"
+                      >
+                        <Shield className="w-3.5 h-3.5" />
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          title={
+                            g.is_frozen
+                              ? `恢复运行 ${g.name} (SIGCONT)`
+                              : g.category === "system"
+                                ? `冻结系统进程 ${g.name}（需二次点击确认）`
+                                : `冻结 ${g.name} 使其 CPU 归零且保留现场 (SIGSTOP)`
+                          }
+                          onClick={() =>
+                            guardedAction(
+                              `fg:${g.id}`,
+                              !g.is_frozen && g.category === "system",
+                              () => onFreezeGroup(g, !g.is_frozen)
+                            )
+                          }
+                          className={`p-1 rounded transition cursor-pointer ${
+                            confirmAction === `fg:${g.id}`
+                              ? "bg-sky-500 text-slate-950 font-semibold px-1.5 text-[10px]"
+                              : g.is_frozen
+                                ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
+                                : "hover:bg-sky-500/20 text-slate-400 hover:text-sky-300"
+                          }`}
+                        >
+                          {confirmAction === `fg:${g.id}` ? (
+                            "确认冻结?"
+                          ) : g.is_frozen ? (
+                            <Play className="w-3.5 h-3.5" />
+                          ) : (
+                            <Snowflake className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          title={
+                            g.category === "system"
+                              ? `结束系统进程 ${g.name}（需二次点击确认）`
+                              : `Terminate ${g.name} (SIGTERM)`
+                          }
+                          onClick={() =>
+                            guardedAction(
+                              `tg:${g.id}`,
+                              g.category === "system",
+                              () => onKillGroup(g, false)
+                            )
+                          }
+                          className={`p-1 rounded transition cursor-pointer ${
+                            confirmAction === `tg:${g.id}`
+                              ? "bg-amber-500 text-slate-950 font-semibold px-1.5 text-[10px]"
+                              : "hover:bg-amber-500/20 text-slate-400 hover:text-amber-300"
+                          }`}
+                        >
+                          {confirmAction === `tg:${g.id}` ? (
+                            "确认?"
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          title={`强制结束 ${g.name} (SIGKILL，需二次点击确认)`}
+                          onClick={() =>
+                            guardedAction(`kg:${g.id}`, true, () => onKillGroup(g, true))
+                          }
+                          className={`p-1 rounded transition cursor-pointer ${
+                            confirmAction === `kg:${g.id}`
+                              ? "bg-rose-500 text-white font-semibold px-1.5 text-[10px]"
+                              : "hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
+                          }`}
+                        >
+                          {confirmAction === `kg:${g.id}` ? (
+                            "强杀?"
+                          ) : (
+                            <Skull className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
 
@@ -281,35 +380,79 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                           {formatBytes(p.memory_bytes)}
                         </span>
                         <div className="flex items-center justify-end gap-1">
-                          <button
-                            title={p.frozen ? `恢复 PID ${p.pid} (SIGCONT)` : `冻结 PID ${p.pid} (SIGSTOP)`}
-                            onClick={() => onFreezePid(p.pid, p.name, !p.frozen)}
-                            className={`p-1 rounded cursor-pointer ${
-                              p.frozen
-                                ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
-                                : "hover:bg-sky-500/20 text-slate-500 hover:text-sky-300"
-                            }`}
-                          >
-                            {p.frozen ? (
-                              <Play className="w-3 h-3" />
-                            ) : (
-                              <Snowflake className="w-3 h-3" />
-                            )}
-                          </button>
-                          <button
-                            title={`Quit PID ${p.pid}`}
-                            onClick={() => onKillPid(p.pid, p.name, false)}
-                            className="p-1 rounded hover:bg-amber-500/20 text-slate-500 hover:text-amber-300 cursor-pointer"
-                          >
-                            <XCircle className="w-3 h-3" />
-                          </button>
-                          <button
-                            title={`Force Kill PID ${p.pid}`}
-                            onClick={() => onKillPid(p.pid, p.name, true)}
-                            className="p-1 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-400 cursor-pointer"
-                          >
-                            <Skull className="w-3 h-3" />
-                          </button>
+                          {isProtectedCoreName(p.name) ? (
+                            <span title="受保护核心进程" className="p-1 text-emerald-400/70">
+                              <Shield className="w-3 h-3" />
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                title={p.frozen ? `恢复 PID ${p.pid} (SIGCONT)` : `冻结 PID ${p.pid} (SIGSTOP)`}
+                                onClick={() =>
+                                  guardedAction(
+                                    `fp:${p.pid}`,
+                                    !p.frozen && p.category === "system",
+                                    () => onFreezePid(p.pid, p.name, !p.frozen)
+                                  )
+                                }
+                                className={`p-1 rounded cursor-pointer ${
+                                  confirmAction === `fp:${p.pid}`
+                                    ? "bg-sky-500 text-slate-950 font-semibold px-1 text-[9px]"
+                                    : p.frozen
+                                      ? "bg-sky-500/20 text-sky-300 hover:bg-sky-500/35"
+                                      : "hover:bg-sky-500/20 text-slate-500 hover:text-sky-300"
+                                }`}
+                              >
+                                {confirmAction === `fp:${p.pid}` ? (
+                                  "冻结?"
+                                ) : p.frozen ? (
+                                  <Play className="w-3 h-3" />
+                                ) : (
+                                  <Snowflake className="w-3 h-3" />
+                                )}
+                              </button>
+                              <button
+                                title={`Quit PID ${p.pid}`}
+                                onClick={() =>
+                                  guardedAction(
+                                    `tp:${p.pid}`,
+                                    p.category === "system",
+                                    () => onKillPid(p.pid, p.name, false)
+                                  )
+                                }
+                                className={`p-1 rounded cursor-pointer ${
+                                  confirmAction === `tp:${p.pid}`
+                                    ? "bg-amber-500 text-slate-950 font-semibold px-1 text-[9px]"
+                                    : "hover:bg-amber-500/20 text-slate-500 hover:text-amber-300"
+                                }`}
+                              >
+                                {confirmAction === `tp:${p.pid}` ? (
+                                  "确认?"
+                                ) : (
+                                  <XCircle className="w-3 h-3" />
+                                )}
+                              </button>
+                              <button
+                                title={`强制结束 PID ${p.pid} (SIGKILL，需二次确认)`}
+                                onClick={() =>
+                                  guardedAction(`kp:${p.pid}`, true, () =>
+                                    onKillPid(p.pid, p.name, true)
+                                  )
+                                }
+                                className={`p-1 rounded cursor-pointer ${
+                                  confirmAction === `kp:${p.pid}`
+                                    ? "bg-rose-500 text-white font-semibold px-1 text-[9px]"
+                                    : "hover:bg-rose-500/20 text-slate-500 hover:text-rose-400"
+                                }`}
+                              >
+                                {confirmAction === `kp:${p.pid}` ? (
+                                  "强杀?"
+                                ) : (
+                                  <Skull className="w-3 h-3" />
+                                )}
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     ))}

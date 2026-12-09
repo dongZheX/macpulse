@@ -1733,9 +1733,19 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                       return (
                         <div
                           key={f.path}
-                          onClick={() =>
-                            setSelectedDupes((p) => ({ ...p, [f.path]: !p[f.path] }))
-                          }
+                          onClick={() => {
+                            const willSelect = !selectedDupes[f.path];
+                            if (willSelect) {
+                              const othersUnselected = g.files.filter(
+                                (other) => other.path !== f.path && !selectedDupes[other.path]
+                              ).length;
+                              if (othersUnselected === 0) {
+                                onToast("🛡️ 为防文件彻底丢失，每组重复文件至少保留 1 份副本！");
+                                return;
+                              }
+                            }
+                            setSelectedDupes((p) => ({ ...p, [f.path]: willSelect }));
+                          }}
                           className={`grid grid-cols-[32px_58px_1fr_54px_38px] items-center px-3.5 py-2 text-xs cursor-pointer transition ${
                             checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.03]"
                           }`}

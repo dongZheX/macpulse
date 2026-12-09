@@ -1605,15 +1605,31 @@ fn handle_freeze_thaw(
     } else {
         let q = target.trim().to_ascii_lowercase();
         let snap = engine.process_snapshot(ProcessSort::Cpu, Some(target));
-        let matched = snap
+        let exact = snap
             .groups
             .iter()
-            .find(|g| g.name.eq_ignore_ascii_case(target.trim()))
-            .or_else(|| {
-                snap.groups
-                    .iter()
-                    .find(|g| g.name.to_ascii_lowercase().contains(&q))
-            });
+            .find(|g| g.name.eq_ignore_ascii_case(target.trim()));
+        let matched = if let Some(g) = exact {
+            Some(g)
+        } else {
+            let partial: Vec<_> = snap
+                .groups
+                .iter()
+                .filter(|g| g.name.to_ascii_lowercase().contains(&q))
+                .collect();
+            if partial.len() > 1 {
+                eprintln!(
+                    "{} Ambiguous target `{target}` matched {} apps — pass exact name or PID to avoid mistakes:",
+                    "error:".red().bold(),
+                    partial.len()
+                );
+                for g in partial.iter().take(8) {
+                    eprintln!("  - {} (main PID {})", g.name.white().bold(), g.main_pid);
+                }
+                return ExitCode::FAILURE;
+            }
+            partial.into_iter().next()
+        };
         match matched {
             Some(group) => {
                 if freeze && macpulse_core::process::is_protected_from_freeze(&group.name) {

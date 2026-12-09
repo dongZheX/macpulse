@@ -455,8 +455,8 @@ const KNOWN_PROBES: &[KnownProbe] = &[
         category: XrayCategory::BackupSystem,
         rel_or_abs: "~/Library/Logs",
         explanation: "长期积累的崩溃日志、运行日志与诊断报告",
-        action_hint: "可安全移入废纸篓释放空间",
-        can_trash: true,
+        action_hint: "点击在 Finder 中打开，选择性删除内部陈年日志文件（已保护根目录本身）",
+        can_trash: false,
     },
     KnownProbe {
         id: "sys-trash",

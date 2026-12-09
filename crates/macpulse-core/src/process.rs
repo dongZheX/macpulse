@@ -408,18 +408,117 @@ pub fn collect_process_snapshot(
     }
 }
 
-/// Send SIGTERM (or SIGKILL if `force` is true) to a single process.
-pub fn kill_pid(pid: u32, force: bool) -> KillResult {
+unsafe extern "C" {
+    fn proc_name(pid: libc::c_int, buffer: *mut libc::c_void, buffersize: u32) -> libc::c_int;
+}
+
+/// Query macOS kernel directly for the process name of `pid` (microseconds, zero subprocess).
+/// Tries `proc_name(2)` first (full name for same-user procs), then falls back to
+/// `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)` which also reads root/system daemons
+/// such as `launchd` (PID 1) and `WindowServer`.
+pub fn process_name_for_pid(pid: u32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `proc_name` writes at most `buf.len()` bytes into `buf` and returns byte length.
+    let len = unsafe {
+        proc_name(
+            pid as libc::c_int,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            buf.len() as u32,
+        )
+    };
+    if len > 0 {
+        let slice = &buf[..((len as usize).min(buf.len()))];
+        let trimmed = match slice.iter().position(|&b| b == 0) {
+            Some(nul) => &slice[..nul],
+            None => slice,
+        };
+        let name = String::from_utf8_lossy(trimmed).trim().to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+
+    // Fallback: single-PID sysinfo query (reads kernel bsdinfo across UID boundaries, e.g. `launchd`, `WindowServer`).
+    let target_pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[target_pid]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    if let Some(proc) = sys.process(target_pid) {
+        let name = proc.name().to_string_lossy().trim().to_string();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+
+    None
+}
+
+const PROTECTED_SYSTEM_PROCS: &[&str] = &[
+    "kernel_task",
+    "launchd",
+    "windowserver",
+    "loginwindow",
+    "finder",
+    "dock",
+    "systemuiserver",
+    "controlcenter",
+    "coreaudiod",
+    "securityagent",
+    "authd",
+    "opendirectoryd",
+    "mds",
+    "mds_stores",
+    "diskarbitrationd",
+    "powerd",
+    "bluetoothd",
+    "configd",
+    "fseventsd",
+    "mdnsresponder",
+    "sshd",
+    "cupsd",
+    "macpulse",
+    "macpulse-app",
+];
+
+/// Returns true if signaling/freezing this process/app name could crash, lock up, or log out macOS.
+pub fn is_protected_from_freeze(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    PROTECTED_SYSTEM_PROCS.iter().any(|p| lower == *p)
+}
+
+/// Validate a PID against kernel process name + self PID before sending destructive signals.
+fn check_signal_safety(pid: u32, action_verb: &str) -> Result<(), String> {
     if pid <= 1 {
+        return Err(format!("Refusing to {action_verb} PID <= 1"));
+    }
+    if pid == std::process::id() {
+        return Err(format!("Refusing to {action_verb} MacPulse itself (PID {pid})"));
+    }
+    if let Some(real_name) = process_name_for_pid(pid)
+        && is_protected_from_freeze(&real_name)
+    {
+        return Err(format!(
+            "为防止系统崩溃或强制注销，已拒绝{action_verb}核心系统进程 `{real_name}` (PID {pid})"
+        ));
+    }
+    Ok(())
+}
+
+/// Send SIGTERM (or SIGKILL if `force` is true) to a single process (with kernel-verified system guardrails).
+pub fn kill_pid(pid: u32, force: bool) -> KillResult {
+    if let Err(err) = check_signal_safety(pid, if force { "强制结束" } else { "结束" }) {
         return KillResult {
             pid,
             success: false,
-            error: Some("Refusing to signal PID <= 1".to_string()),
+            error: Some(err),
         };
     }
 
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-    // SAFETY: `libc::kill` is a standard POSIX syscall; pid > 1 was verified above.
+    // SAFETY: `libc::kill` is a standard POSIX syscall; pid safety was verified above.
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if rc == 0 {
         KillResult {
@@ -443,20 +542,21 @@ pub fn kill_pids(pids: &[u32], force: bool) -> Vec<KillResult> {
 }
 
 /// Freeze (SIGSTOP) or Thaw (SIGCONT) a single process without losing its memory/UI state.
-/// Refuses to freeze PID <= 1 or MacPulse's own process.
+/// Kernel-verifies process name on freeze so critical macOS services can never be frozen.
 pub fn freeze_or_thaw_pid(pid: u32, freeze: bool) -> KillResult {
-    if pid <= 1 {
+    if freeze {
+        if let Err(err) = check_signal_safety(pid, "冻结") {
+            return KillResult {
+                pid,
+                success: false,
+                error: Some(err),
+            };
+        }
+    } else if pid <= 1 {
         return KillResult {
             pid,
             success: false,
-            error: Some("Refusing to freeze/thaw PID <= 1".to_string()),
-        };
-    }
-    if freeze && pid == std::process::id() {
-        return KillResult {
-            pid,
-            success: false,
-            error: Some("Refusing to freeze MacPulse itself".to_string()),
+            error: Some("Refusing to thaw PID <= 1".to_string()),
         };
     }
 
@@ -486,24 +586,6 @@ pub fn freeze_or_thaw_pids(pids: &[u32], freeze: bool) -> Vec<KillResult> {
         .collect()
 }
 
-const PROTECTED_FREEZE_NAMES: &[&str] = &[
-    "kernel_task",
-    "launchd",
-    "windowserver",
-    "loginwindow",
-    "finder",
-    "dock",
-    "systemuiserver",
-    "macpulse",
-    "macpulse-app",
-];
-
-/// Returns true if freezing this process/app name could lock up the macOS desktop session.
-pub fn is_protected_from_freeze(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    PROTECTED_FREEZE_NAMES.iter().any(|p| lower == *p)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +609,20 @@ mod tests {
     fn non_bundle_returns_none() {
         let p = Path::new("/opt/homebrew/bin/node");
         assert_eq!(extract_app_bundle(p), None);
+    }
+
+    #[test]
+    fn refuses_self_and_critical_system_signals() {
+        let self_pid = std::process::id();
+        assert!(!kill_pid(1, true).success);
+        assert!(!kill_pid(self_pid, true).success);
+        assert!(!freeze_or_thaw_pid(1, true).success);
+        assert!(!freeze_or_thaw_pid(self_pid, true).success);
+        assert!(is_protected_from_freeze("WindowServer"));
+        assert!(is_protected_from_freeze("ControlCenter"));
+        assert!(is_protected_from_freeze("launchd"));
+        assert!(is_protected_from_freeze("MacPulse"));
+        assert!(!is_protected_from_freeze("Google Chrome"));
+        assert_eq!(process_name_for_pid(1).as_deref(), Some("launchd"));
     }
 }

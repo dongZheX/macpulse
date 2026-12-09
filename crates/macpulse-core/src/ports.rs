@@ -263,20 +263,26 @@ pub fn list_listening_ports(sys: &System, filter: Option<&str>) -> Result<Vec<Po
     Ok(entries)
 }
 
-/// Kill all processes currently listening on `port`.
+/// Kill all processes currently listening on `port` (refuses protected macOS system daemons).
 pub fn kill_by_port(sys: &System, port: u16, force: bool) -> Result<Vec<KillResult>, String> {
     let entries = list_listening_ports(sys, None)?;
-    let mut pids: Vec<u32> = entries
-        .into_iter()
-        .filter(|e| e.port == port)
-        .map(|e| e.pid)
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-
-    if pids.is_empty() {
+    let matching: Vec<PortEntry> = entries.into_iter().filter(|e| e.port == port).collect();
+    if matching.is_empty() {
         return Err(format!("No listening process found on port {port}"));
     }
+
+    for e in &matching {
+        if crate::process::is_protected_from_freeze(&e.process_name) {
+            return Err(format!(
+                "端口 :{port} 由系统核心进程 `{}` (PID {}) 占用，已拒绝自动结束",
+                e.process_name, e.pid
+            ));
+        }
+    }
+
+    let mut pids: Vec<u32> = matching.into_iter().map(|e| e.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
 
     Ok(kill_pids(&pids, force))
 }

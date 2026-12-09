@@ -206,6 +206,8 @@ fn discover_app_bundles(include_system: bool) -> Vec<PathBuf> {
     let mut roots = vec![PathBuf::from("/Applications"), home.join("Applications")];
     if include_system {
         roots.push(PathBuf::from("/System/Applications"));
+        roots.push(PathBuf::from("/Library/Input Methods"));
+        roots.push(home.join("Library/Input Methods"));
     }
 
     let mut bundle_paths = Vec::new();
@@ -298,6 +300,26 @@ fn normalize_token(s: &str) -> String {
         .collect()
 }
 
+const PROTECTED_LIBRARY_NAMES: &[&str] = &[
+    "apple",
+    "keychains",
+    "mail",
+    "messages",
+    "safari",
+    "mobilesync",
+    "clouddocs",
+    "accounts",
+    "passwords",
+    "contacts",
+    "calendars",
+    "addressbook",
+    "cookies",
+    "cloudkit",
+    "fileprovider",
+    "dock",
+    "spotlight",
+];
+
 fn entry_matches_app(
     entry_name: &str,
     app_name: &str,
@@ -305,7 +327,7 @@ fn entry_matches_app(
     bundle_id: Option<&str>,
 ) -> bool {
     let lower = entry_name.to_ascii_lowercase();
-    if lower.starts_with("com.apple.") || lower == "apple" {
+    if lower.starts_with("com.apple.") || PROTECTED_LIBRARY_NAMES.contains(&lower.as_str()) {
         return false;
     }
 
@@ -450,6 +472,38 @@ pub fn inspect_app_uninstall(app_path: &Path) -> Result<AppUninstallPlan, String
     })
 }
 
+/// Returns true if `name` looks like a 36-char UUID (e.g. Apple Silicon iOS/iPadOS App containers).
+fn is_uuid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+}
+
+/// Resolve the real bundle ID of a UUID container via `.com.apple.containermanagerd.metadata.plist`.
+fn container_metadata_bundle_id(dir: &Path) -> Option<String> {
+    let plist = dir.join(".com.apple.containermanagerd.metadata.plist");
+    if !plist.exists() {
+        return None;
+    }
+    let out = Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :MCMMetadataIdentifier"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if id.is_empty() { None } else { Some(id) }
+}
+
 /// Pearcleaner-style Orphaned Leftover Hunter:
 /// Discovers `~/Library/*` folders/caches whose parent app is NO LONGER installed.
 pub fn scan_orphaned_leftovers(min_size_bytes: u64) -> OrphanScanResult {
@@ -551,6 +605,12 @@ pub fn scan_orphaned_leftovers(min_size_bytes: u64) -> OrphanScanResult {
         "coresimulator",
         "developer",
         "xcode",
+        "org.swift.",
+        "swiftpm",
+        "typescript",
+        "askpermissiond",
+        "libcachedimagedata",
+        "caches",
     ];
 
     let home = home_dir();
@@ -575,7 +635,17 @@ pub fn scan_orphaned_leftovers(min_size_bytes: u64) -> OrphanScanResult {
             let Some(ename) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            let lower = ename.to_ascii_lowercase();
+            // On Apple Silicon, iOS/iPadOS apps store live data in UUID folders under ~/Library/Containers.
+            // Never blindly flag UUID containers as orphans — resolve their real bundle ID or skip safely!
+            let effective_name = if is_uuid_name(ename) {
+                match container_metadata_bundle_id(&p) {
+                    Some(real_bid) => real_bid,
+                    None => continue,
+                }
+            } else {
+                ename.to_string()
+            };
+            let lower = effective_name.to_ascii_lowercase();
             if PROTECTED_ORPHAN_PREFIXES
                 .iter()
                 .any(|pref| lower == *pref || lower.starts_with(pref))
@@ -635,34 +705,83 @@ pub fn scan_orphaned_leftovers(min_size_bytes: u64) -> OrphanScanResult {
 }
 
 fn validate_uninstall_target(raw: &str) -> Result<PathBuf, String> {
-    let canonical =
-        fs::canonicalize(Path::new(raw)).map_err(|e| format!("Path not found: {e}"))?;
+    let raw_path = Path::new(raw);
+    let lmeta = fs::symlink_metadata(raw_path).map_err(|e| format!("Path not found: {e}"))?;
     let home = fs::canonicalize(home_dir()).unwrap_or_else(|_| home_dir());
     let user_apps = home.join("Applications");
     let user_lib = home.join("Library");
     let sys_apps = Path::new("/Applications");
 
-    if canonical.starts_with("/System") {
+    // Never resolve through symlinks so deleting a symlink can never delete its target directory!
+    let resolved = if lmeta.file_type().is_symlink() {
+        let parent = raw_path
+            .parent()
+            .ok_or_else(|| "Invalid symlink path".to_string())?;
+        let fname = raw_path
+            .file_name()
+            .ok_or_else(|| "Invalid symlink filename".to_string())?;
+        fs::canonicalize(parent)
+            .map_err(|e| format!("Parent path not found: {e}"))?
+            .join(fname)
+    } else {
+        fs::canonicalize(raw_path).map_err(|e| format!("Path not found: {e}"))?
+    };
+
+    if resolved.starts_with("/System") {
         return Err("Refusing to remove protected macOS system application".to_string());
     }
 
-    let is_app_bundle = canonical
+    let is_app_bundle = resolved
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(".app"));
-    if is_app_bundle && (canonical.starts_with(sys_apps) || canonical.starts_with(&user_apps)) {
-        return Ok(canonical);
+    if is_app_bundle && (resolved.starts_with(sys_apps) || resolved.starts_with(&user_apps)) {
+        if resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("MacPulse.app"))
+        {
+            return Err("为避免运行中自删异常，请退出 MacPulse 后再移除本体".to_string());
+        }
+        return Ok(resolved);
     }
 
-    if let Ok(rel) = canonical.strip_prefix(&user_lib)
-        && rel.components().count() >= 2
-    {
-        return Ok(canonical);
+    const FORBIDDEN_UNINSTALL_LIB_ROOTS: &[&str] = &[
+        "Keychains",
+        "Mail",
+        "Messages",
+        "MobileSync",
+        "Safari",
+        "Accounts",
+        "Passwords",
+        "Contacts",
+        "Calendars",
+        "AddressBook",
+        "Mobile Documents",
+    ];
+
+    if let Ok(rel) = resolved.strip_prefix(&user_lib) {
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+            .collect();
+        if comps.len() >= 2 {
+            if FORBIDDEN_UNINSTALL_LIB_ROOTS
+                .iter()
+                .any(|f| comps[0].eq_ignore_ascii_case(f))
+            {
+                return Err(format!(
+                    "为保护个人核心数据，已禁止卸载器删除 ~/Library/{} 下的文件",
+                    comps[0]
+                ));
+            }
+            return Ok(resolved);
+        }
     }
 
     Err(format!(
         "Refusing to uninstall non-app/non-leftover path: {}",
-        canonical.display()
+        resolved.display()
     ))
 }
 
@@ -694,10 +813,17 @@ pub fn uninstall_paths_with_options(
                     };
                 }
             };
-            let (sz, _) = dir_size_fast(&canonical);
+            let is_symlink = fs::symlink_metadata(&canonical)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let (sz, _) = if is_symlink {
+                (0, 1)
+            } else {
+                dir_size_fast(&canonical)
+            };
 
             if permanent {
-                let res = if canonical.is_dir() {
+                let res = if !is_symlink && canonical.is_dir() {
                     fs::remove_dir_all(&canonical)
                 } else {
                     fs::remove_file(&canonical)
@@ -805,5 +931,9 @@ mod tests {
             "Safari",
             Some("com.apple.Safari")
         ));
+        assert!(!entry_matches_app("Keychains", "Keychains", "Keychains", None));
+        assert!(!entry_matches_app("Mail", "Mail", "Mail", None));
+        assert!(is_uuid_name("C7FF0B62-BCD3-4D68-AF95-CB19EAAF1234"));
+        assert!(!is_uuid_name("com.tencent.xinWeChat"));
     }
 }

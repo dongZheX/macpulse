@@ -4,7 +4,7 @@
 //! 2) Discovers local LLM / AI model weights scattered across Ollama, HuggingFace Hub,
 //!    LM Studio, Whisper, PyTorch, and MLX caches.
 
-use crate::disk::{expand_tilde, home_dir};
+use crate::disk::{expand_tilde, has_full_disk_access, home_dir};
 use crate::fastwalk::{BulkObjKind, read_dir_bulk};
 use crate::xray::fast_dir_stats;
 use rayon::prelude::*;
@@ -111,10 +111,28 @@ fn classify_artifact(dir_name: &str, parent: &Path) -> Option<(&'static str, &'s
             "安全可删：随时可用 npm/pnpm/yarn install 恢复，绝不影响源码",
         )),
         "target" => {
-            if parent.join("Cargo.toml").exists() || parent.join("pom.xml").exists() {
+            let target_dir = parent.join("target");
+            let looks_like_cargo_or_maven = target_dir.join("CACHEDIR.TAG").exists()
+                || target_dir.join("debug").is_dir()
+                || target_dir.join("release").is_dir()
+                || target_dir.join("classes").is_dir()
+                || target_dir.join("maven-status").is_dir();
+            if looks_like_cargo_or_maven
+                && (parent.join("Cargo.toml").exists() || parent.join("pom.xml").exists())
+            {
                 Some((
                     "Rust / Maven 编译产物",
                     "安全可删：下次 cargo/mvn build 自动重建，通常单项目占 1–10 GB",
+                ))
+            } else {
+                None
+            }
+        }
+        ".build" => {
+            if parent.join("Package.swift").exists() {
+                Some((
+                    "SwiftPM 编译产物",
+                    "安全可删：下次 swift build 自动重建",
                 ))
             } else {
                 None
@@ -152,12 +170,13 @@ fn classify_artifact(dir_name: &str, parent: &Path) -> Option<(&'static str, &'s
             "安全可删：下次 Gradle 构建自动生成",
         )),
         "build" | "DerivedData" => {
-            if parent.join("CMakeLists.txt").exists()
-                || parent.join("build.gradle").exists()
-                || parent.join("build.gradle.kts").exists()
-                || parent.join("Package.swift").exists()
-                || parent.join("pubspec.yaml").exists()
-            {
+            let build_dir = parent.join(dir_name);
+            let verified_build_output = dir_name == "DerivedData"
+                || build_dir.join("CMakeCache.txt").exists()
+                || build_dir.join("build.ninja").exists()
+                || (parent.join("build.gradle").exists() || parent.join("build.gradle.kts").exists())
+                || (parent.join("pubspec.yaml").exists() && build_dir.join("flutter_assets").exists());
+            if verified_build_output {
                 Some((
                     "项目编译输出目录",
                     "安全可删：纯编译产物，下次构建重新生成",
@@ -233,7 +252,8 @@ fn collect_artifact_candidates(
 
 fn default_dev_roots() -> Vec<PathBuf> {
     let home = home_dir();
-    let candidates = [
+    let fda = has_full_disk_access();
+    let mut candidates = vec![
         "Projects",
         "projects",
         "Code",
@@ -245,9 +265,11 @@ fn default_dev_roots() -> Vec<PathBuf> {
         "work",
         "src",
         "dev",
-        "Documents",
-        "Desktop",
     ];
+    if fda {
+        candidates.push("Documents");
+        candidates.push("Desktop");
+    }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for rel in candidates {

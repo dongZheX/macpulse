@@ -1082,25 +1082,43 @@ pub fn scan_cleanable(min_size_bytes: u64) -> CleanScanResult {
     }
 }
 
-/// Validate that a path is safe to send to macOS Trash (strictly inside `$HOME` and never a critical root).
+/// Validate that a path is safe to trash or permanently delete:
+/// - NEVER follows a symlink target (if `target` itself is a symlink, validates the symlink's parent
+///   and returns the un-followed symlink path so deletion only unlinks the symlink, never its target!)
+/// - Strictly inside `$HOME`
+/// - Refuses critical top-level user directories, sensitive dotdirs (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`),
+///   critical `~/Library/*` roots, and EVERYTHING inside Keychains/Mail/Messages/Accounts/Passwords.
 fn is_safe_to_trash(target: &Path) -> Result<PathBuf, String> {
-    let canonical =
-        fs::canonicalize(target).map_err(|e| format!("Path not found: {e}"))?;
+    let lmeta = fs::symlink_metadata(target).map_err(|e| format!("Path not found: {e}"))?;
     let home = fs::canonicalize(home_dir()).unwrap_or_else(|_| home_dir());
 
-    if canonical == home || canonical == Path::new("/") {
-        return Err("Refusing to trash root or home directory".to_string());
+    let resolved = if lmeta.file_type().is_symlink() {
+        let parent = target
+            .parent()
+            .ok_or_else(|| "Invalid symlink path".to_string())?;
+        let fname = target
+            .file_name()
+            .ok_or_else(|| "Invalid symlink filename".to_string())?;
+        let canon_parent =
+            fs::canonicalize(parent).map_err(|e| format!("Parent path not found: {e}"))?;
+        canon_parent.join(fname)
+    } else {
+        fs::canonicalize(target).map_err(|e| format!("Path not found: {e}"))?
+    };
+
+    if resolved == home || resolved == Path::new("/") {
+        return Err("Refusing to delete root or home directory".to_string());
     }
 
-    if !canonical.starts_with(&home) {
+    if !resolved.starts_with(&home) {
         return Err(format!(
-            "Refusing to trash path outside home directory: {}",
-            canonical.display()
+            "Refusing to delete path outside home directory: {}",
+            resolved.display()
         ));
     }
 
-    // Protect direct top-level critical folders inside $HOME
-    let protected_top = [
+    // Direct top-level folders inside $HOME that must never be deleted wholesale
+    const PROTECTED_TOP: &[&str] = &[
         "Desktop",
         "Documents",
         "Downloads",
@@ -1109,21 +1127,88 @@ fn is_safe_to_trash(target: &Path) -> Result<PathBuf, String> {
         "Pictures",
         "Movies",
         "Music",
+        "Public",
+        "Projects",
+        "Code",
+        "Developer",
         ".ssh",
         ".gnupg",
+        ".aws",
+        ".kube",
+        ".config",
         ".Trash",
     ];
-    if let Ok(rel) = canonical.strip_prefix(&home) {
-        let components: Vec<_> = rel.components().collect();
-        if components.len() == 1
-            && let Some(first) = components[0].as_os_str().to_str()
-            && protected_top.contains(&first)
-        {
-            return Err(format!("Refusing to trash protected directory ~/{first}"));
+
+    // Sensitive credential directories whose ENTIRE subtree is off-limits
+    const PROTECTED_SUBTREES_TOP: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube"];
+
+    // Critical `~/Library/<X>` root folders that must never be deleted wholesale
+    const PROTECTED_LIBRARY_ROOTS: &[&str] = &[
+        "Caches",
+        "Application Support",
+        "Containers",
+        "Group Containers",
+        "Preferences",
+        "Logs",
+        "LaunchAgents",
+        "Application Scripts",
+        "Keychains",
+        "Mail",
+        "Messages",
+        "Calendars",
+        "Contacts",
+        "Safari",
+        "Mobile Documents",
+        "Accounts",
+        "Passwords",
+        "Cookies",
+        "Developer",
+    ];
+
+    // Critical `~/Library/<X>/**` subtrees containing personal data / credentials
+    const PROTECTED_LIBRARY_SUBTREES: &[&str] = &[
+        "Keychains",
+        "Mail",
+        "Messages",
+        "Accounts",
+        "Passwords",
+        "Calendars",
+        "Contacts",
+        "AddressBook",
+    ];
+
+    if let Ok(rel) = resolved.strip_prefix(&home) {
+        let components: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+            .collect();
+
+        if components.is_empty() {
+            return Err("Refusing to delete home directory".to_string());
+        }
+
+        let first = components[0].as_str();
+        if components.len() == 1 && PROTECTED_TOP.contains(&first) {
+            return Err(format!("为防误删，已保护系统/个人核心目录 ~/{first}"));
+        }
+        if PROTECTED_SUBTREES_TOP.contains(&first) {
+            return Err(format!("为防泄露/丢失密钥，已禁止删除 ~/{first} 下的文件"));
+        }
+
+        if first == "Library" && components.len() >= 2 {
+            let second = components[1].as_str();
+            if components.len() == 2 && PROTECTED_LIBRARY_ROOTS.contains(&second) {
+                return Err(format!("为防系统损坏，已禁止整目录删除 ~/Library/{second}"));
+            }
+            if PROTECTED_LIBRARY_SUBTREES.contains(&second) {
+                return Err(format!(
+                    "为防丢失个人数据/钥匙串，已禁止删除 ~/Library/{second} 下的内容"
+                ));
+            }
         }
     }
 
-    Ok(canonical)
+    Ok(resolved)
 }
 
 /// Safely move paths to macOS Trash using native `/usr/bin/trash` (supports Finder Put Back).
@@ -1953,8 +2038,25 @@ pub fn permanent_delete_paths(paths: &[String]) -> Vec<TrashItemResult> {
                 }
             };
 
-            let (size_before, _) = dir_size_fast(&canonical);
-            let res = if canonical.is_dir() {
+            let lmeta = match fs::symlink_metadata(&canonical) {
+                Ok(m) => m,
+                Err(e) => {
+                    return TrashItemResult {
+                        path: raw.clone(),
+                        reclaimed_bytes: 0,
+                        success: false,
+                        error: Some(e.to_string()),
+                    };
+                }
+            };
+            let is_symlink = lmeta.file_type().is_symlink();
+            let (size_before, _) = if is_symlink {
+                (0, 1)
+            } else {
+                dir_size_fast(&canonical)
+            };
+            // Never call remove_dir_all on a symlink — unlink the symlink itself!
+            let res = if !is_symlink && lmeta.is_dir() {
                 fs::remove_dir_all(&canonical)
             } else {
                 fs::remove_file(&canonical)
@@ -2001,10 +2103,13 @@ pub fn empty_user_trash() -> Result<u64, String> {
     let mut first_err: Option<String> = None;
     for entry in rd.flatten() {
         let p = entry.path();
-        let res = if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            fs::remove_dir_all(&p)
-        } else {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let res = if ft.is_symlink() || !ft.is_dir() {
             fs::remove_file(&p)
+        } else {
+            fs::remove_dir_all(&p)
         };
         if let Err(e) = res
             && first_err.is_none()
@@ -2049,19 +2154,56 @@ fn partial_file_hash(path: &Path, size: u64) -> Option<(u64, u64)> {
     Some((h1, h2))
 }
 
+/// Hardware-accelerated macOS CommonCrypto SHA-256 bindings (built into libSystem, zero crate deps).
+#[repr(C)]
+struct CcSha256Ctx {
+    count: [u32; 2],
+    hash: [u32; 8],
+    wbuf: [u32; 16],
+}
+
+unsafe extern "C" {
+    fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> libc::c_int;
+    fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const libc::c_void, len: u32) -> libc::c_int;
+    fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> libc::c_int;
+}
+
+/// Cryptographic SHA-256 full-file streaming hash (Apple Silicon hardware accelerated).
+/// Eliminates any risk of hash-collision false positives when identifying duplicate files.
 fn full_file_hash(path: &Path) -> Option<String> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
     let mut buf = [0u8; 65536];
-    let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64);
+    let mut ctx = CcSha256Ctx {
+        count: [0; 2],
+        hash: [0; 8],
+        wbuf: [0; 16],
+    };
+    // SAFETY: `ctx` is a valid properly aligned `CC_SHA256_CTX` struct.
+    unsafe {
+        CC_SHA256_Init(&mut ctx);
+    }
     loop {
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
-        (h1, h2) = fnv1a_128_update(h1, h2, &buf[..n]);
+        // SAFETY: `buf[..n]` is valid readable memory and `n <= 65536 <= u32::MAX`.
+        unsafe {
+            CC_SHA256_Update(&mut ctx, buf.as_ptr() as *const libc::c_void, n as u32);
+        }
     }
-    Some(format!("{h1:016x}{h2:016x}"))
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` has exact size `CC_SHA256_DIGEST_LENGTH` (32 bytes).
+    unsafe {
+        CC_SHA256_Final(digest.as_mut_ptr(), &mut ctx);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
 }
 
 /// 3-Stage Ultra-Fast Duplicate File Finder powered by `getattrlistbulk(2)` + Rayon:
@@ -2313,6 +2455,55 @@ mod tests {
         if lib.exists() {
             assert!(is_safe_to_trash(&lib).is_err());
         }
+        let caches = home_dir().join("Library/Caches");
+        if caches.exists() {
+            assert!(is_safe_to_trash(&caches).is_err());
+        }
+        let logs = home_dir().join("Library/Logs");
+        if logs.exists() {
+            assert!(is_safe_to_trash(&logs).is_err());
+        }
+        let keychains = home_dir().join("Library/Keychains");
+        if keychains.exists() {
+            assert!(is_safe_to_trash(&keychains).is_err());
+        }
+        let ssh = home_dir().join(".ssh");
+        if ssh.exists() {
+            assert!(is_safe_to_trash(&ssh).is_err());
+        }
+    }
+
+    #[test]
+    fn permanent_delete_unlinks_symlink_without_touching_target() {
+        let base = home_dir().join(".macpulse_symlink_safety_test");
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("important_real_dir");
+        let secret = real_dir.join("keep_me.txt");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(&secret, b"precious user data").unwrap();
+
+        let link_path = base.join("link_to_important");
+        std::os::unix::fs::symlink(&real_dir, &link_path).unwrap();
+
+        let res = permanent_delete_paths(&[link_path.to_string_lossy().into_owned()]);
+        assert_eq!(res.len(), 1);
+        assert!(res[0].success, "expected symlink unlink to succeed: {:?}", res[0].error);
+        assert!(!link_path.exists() && fs::symlink_metadata(&link_path).is_err());
+        assert!(secret.exists(), "CRITICAL: symlink target must remain untouched!");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn full_file_hash_matches_standard_sha256() {
+        let f = std::env::temp_dir().join("macpulse_sha256_test.txt");
+        fs::write(&f, b"hello").unwrap();
+        let digest = full_file_hash(&f).expect("sha256 hash");
+        let _ = fs::remove_file(&f);
+        assert_eq!(
+            digest,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
     }
 
     #[test]
