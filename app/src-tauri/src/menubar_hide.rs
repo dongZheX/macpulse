@@ -18,20 +18,23 @@ mod imp {
     const COLLAPSED_LEN: f64 = 10_000.0;
     const AUTOSAVE_NAME: &str = "dev.macpulse.menubar.divider";
 
-    /// Default right-edge offsets so MacPulse's single unified pet (`Item-0`) and its collapsible
-    /// divider (`dev.macpulse.menubar.divider`) sit cleanly on the VISIBLE right side of MacBook
-    /// Pro notches (never swallowed behind the notch!).
+    /// Tightly-clustered right-edge offsets (`340 / 345 / 350`) strictly to the RIGHT of third-party
+    /// & Focus/Sound extras (~404+) so MacPulse's 3 items ALWAYS stick side-by-side as
+    /// `[curtain] [‹ toggle] [🐇 bunny]` on the visible right side of MacBook Pro notches!
     const DEFAULT_POSITIONS: &[(&str, f64)] = &[
-        ("NSStatusItem Preferred Position Item-0", 350.0),
-        ("NSStatusItem Preferred Position dev.macpulse.menubar.divider", 395.0),
+        ("NSStatusItem Preferred Position Item-0", 340.0),
+        ("NSStatusItem Preferred Position dev.macpulse.menubar.toggle", 345.0),
+        ("NSStatusItem Preferred Position dev.macpulse.menubar.divider", 350.0),
     ];
 
     pub fn localized_display_name(bundle_path: &str) -> Option<String> {
-        let fm = NSFileManager::defaultManager();
-        let ns_path = NSString::from_str(bundle_path);
-        let disp = fm.displayNameAtPath(&ns_path).to_string();
-        let clean = disp.trim().trim_end_matches(".app").to_string();
-        if clean.is_empty() { None } else { Some(clean) }
+        objc2::rc::autoreleasepool(|_| {
+            let fm = NSFileManager::defaultManager();
+            let ns_path = NSString::from_str(bundle_path);
+            let disp = fm.displayNameAtPath(&ns_path).to_string();
+            let clean = disp.trim().trim_end_matches(".app").to_string();
+            if clean.is_empty() { None } else { Some(clean) }
+        })
     }
 
     pub fn ensure_default_preferred_positions(force: bool) {
@@ -69,14 +72,18 @@ mod imp {
             let mut guard = slot.borrow_mut();
 
             if !enabled {
-                if let Some(item) = guard.as_ref() {
+                if let Some(item) = guard.take() {
                     item.setLength(EXPANDED_LEN);
-                    item.setVisible(false);
+                    let bar = NSStatusBar::systemStatusBar();
+                    bar.removeStatusItem(&item);
                 }
                 return false;
             }
 
             let item = guard.get_or_insert_with(|| {
+                // Force-seed divider preferred position right before creating a fresh NSStatusItem
+                // so macOS 26 ControlCenter ALWAYS places it immediately left of `toggle` (even after Off->On!).
+                ensure_default_preferred_positions(true);
                 let bar = NSStatusBar::systemStatusBar();
                 let st = bar.statusItemWithLength(EXPANDED_LEN);
                 let name = NSString::from_str(AUTOSAVE_NAME);
@@ -147,15 +154,11 @@ pub fn reset_preferred_positions() {
 
 /// Safely update the collapsible divider on the macOS main thread.
 pub fn apply_organizer_state(app: &tauri::AppHandle, enabled: bool, collapsed: bool) {
-    let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let pet_x = app_clone
-            .tray_by_id("macpulse-tray")
-            .and_then(|t| t.rect().ok().flatten())
-            .map(|r| match r.position {
-                tauri::Position::Physical(p) => p.x as f64,
-                tauri::Position::Logical(p) => p.x,
-            });
-        let _ = imp::apply_state_on_main_thread(enabled, collapsed, pet_x);
+        #[cfg(target_os = "macos")]
+        let anchor_x = crate::native_tray::current_anchor_x_on_main_thread();
+        #[cfg(not(target_os = "macos"))]
+        let anchor_x: Option<f64> = None;
+        let _ = imp::apply_state_on_main_thread(enabled, collapsed, anchor_x);
     });
 }

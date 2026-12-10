@@ -30,6 +30,7 @@ import {
 } from "../types";
 import { formatBytes } from "../format";
 import { useSmartSelection } from "../hooks/useSmartSelection";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 interface AppsTabProps {
   onRevealPath: (path: string) => void;
@@ -47,6 +48,13 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const [loadingList, setLoadingList] = useState(false);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<AppSort>("size");
+  const [appSortDir, setAppSortDir] = useState<SortDir>("desc");
+
+  const handleAppSort = (col: AppSort) => {
+    const next = nextSortState(sort, appSortDir, col, (k) => (k === "size" ? "desc" : "asc"));
+    setSort(next.key);
+    setAppSortDir(next.dir);
+  };
 
   // Active uninstall plan state
   const [activeApp, setActiveApp] = useState<InstalledApp | null>(null);
@@ -66,15 +74,38 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const [orphans, setOrphans] = useState<OrphanScanResult | null>(null);
   const [loadingOrphans, setLoadingOrphans] = useState(false);
   const [orphanSearch, setOrphanSearch] = useState("");
+  const [orphanSortKey, setOrphanSortKey] = useState<"name" | "kind" | "stale" | "size">("size");
+  const [orphanSortDir, setOrphanSortDir] = useState<SortDir>("desc");
+
+  const handleOrphanSort = (col: "name" | "kind" | "stale" | "size") => {
+    const next = nextSortState(orphanSortKey, orphanSortDir, col, (k) =>
+      k === "size" || k === "stale" ? "desc" : "asc"
+    );
+    setOrphanSortKey(next.key);
+    setOrphanSortDir(next.dir);
+  };
 
   const visibleOrphans = useMemo(() => {
     const list = orphans?.items ?? [];
     const q = orphanSearch.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (o) => o.name.toLowerCase().includes(q) || o.path.toLowerCase().includes(q)
-    );
-  }, [orphans, orphanSearch]);
+    const filtered = q
+      ? list.filter((o) => o.name.toLowerCase().includes(q) || o.path.toLowerCase().includes(q))
+      : list;
+    const m = orphanSortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (orphanSortKey) {
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "kind":
+          return a.kind.localeCompare(b.kind) * m || b.size_bytes - a.size_bytes;
+        case "stale":
+          return ((a.modified_days_ago ?? -1) - (b.modified_days_ago ?? -1)) * m;
+        case "size":
+        default:
+          return (a.size_bytes - b.size_bytes) * m;
+      }
+    });
+  }, [orphans, orphanSearch, orphanSortKey, orphanSortDir]);
 
   const orphanSel = useSmartSelection(
     useMemo(() => visibleOrphans.map((o) => o.path), [visibleOrphans])
@@ -91,6 +122,16 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const [editingStartupId, setEditingStartupId] = useState<string | null>(null);
   const [editRunAtLoad, setEditRunAtLoad] = useState(false);
   const [editKeepAlive, setEditKeepAlive] = useState(false);
+  const [startupSortKey, setStartupSortKey] = useState<"name" | "kind" | "status">("kind");
+  const [startupSortDir, setStartupSortDir] = useState<SortDir>("asc");
+
+  const handleStartupSort = (col: "name" | "kind" | "status") => {
+    const next = nextSortState(startupSortKey, startupSortDir, col, (k) =>
+      k === "status" ? "desc" : "asc"
+    );
+    setStartupSortKey(next.key);
+    setStartupSortDir(next.dir);
+  };
 
   const loadStartup = useCallback(async () => {
     setLoadingStartup(true);
@@ -175,7 +216,7 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const visibleStartup = useMemo(() => {
     const list = startup?.items ?? [];
     const q = startupSearch.trim().toLowerCase();
-    return list.filter((i) => {
+    const filtered = list.filter((i) => {
       if (
         startupFilter === "apps" &&
         i.kind !== "login_app" &&
@@ -200,7 +241,21 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
       }
       return true;
     });
-  }, [startup, startupFilter, startupSearch]);
+    const m = startupSortDir === "asc" ? 1 : -1;
+    const statusRank = (it: StartupItem) =>
+      it.pid !== null ? 3 : !it.disabled && it.loaded ? 2 : it.is_orphan ? 0 : 1;
+    return [...filtered].sort((a, b) => {
+      switch (startupSortKey) {
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "status":
+          return (statusRank(a) - statusRank(b)) * m || a.name.localeCompare(b.name);
+        case "kind":
+        default:
+          return a.kind.localeCompare(b.kind) * m || a.name.localeCompare(b.name);
+      }
+    });
+  }, [startup, startupFilter, startupSearch, startupSortKey, startupSortDir]);
 
   const loadApps = useCallback(async () => {
     setLoadingList(true);
@@ -280,15 +335,16 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
           a.arch.toLowerCase().includes(q)
       );
     }
+    const m = appSortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
-      if (sort === "name") return a.name.localeCompare(b.name);
+      if (sort === "name") return a.name.localeCompare(b.name) * m;
       if (sort === "recent") {
-        return (a.modified_days_ago ?? 99999) - (b.modified_days_ago ?? 99999);
+        return ((a.modified_days_ago ?? 99999) - (b.modified_days_ago ?? 99999)) * m;
       }
-      return b.size_bytes - a.size_bytes;
+      return (a.size_bytes - b.size_bytes) * m;
     });
     return list;
-  }, [appsData, filter, sort]);
+  }, [appsData, filter, sort, appSortDir]);
 
   const selectedTargets = useMemo(() => {
     if (!plan) return [];
@@ -491,18 +547,19 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
             ).map((s) => (
               <button
                 key={s.id}
-                onClick={() => setSort(s.id)}
+                onClick={() => handleAppSort(s.id)}
                 className={`px-2 py-1 rounded cursor-pointer ${
                   sort === s.id
-                    ? "bg-white/[0.12] text-white"
+                    ? "bg-white/[0.12] text-white font-medium"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 {s.label}
+                {sort === s.id ? (appSortDir === "asc" ? " ↑" : " ↓") : ""}
               </button>
             ))}
           </div>
-        ) : (
+        ) : mode === "orphans" ? (
           <div className="flex items-center gap-2">
             {orphans && (
               <span className="text-[11px] font-mono text-slate-400">
@@ -522,7 +579,7 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
               重新扫描
             </button>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* MODE 1: INSTALLED APPS (Geek + Pearcleaner Split View) */}
@@ -927,12 +984,36 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                   ) : null}
                 </button>
               </div>
-              <span>
-                孤儿残留目录 (已选 {orphanSel.selectedCount}/{visibleOrphans.length})
-              </span>
-              <span>位置</span>
-              <span className="text-right">未动</span>
-              <span className="text-right">大小</span>
+              <SortHeader
+                label={`孤儿残留目录 (已选 ${orphanSel.selectedCount}/${visibleOrphans.length})`}
+                column="name"
+                activeColumn={orphanSortKey}
+                dir={orphanSortDir}
+                onSort={handleOrphanSort}
+              />
+              <SortHeader
+                label="位置"
+                column="kind"
+                activeColumn={orphanSortKey}
+                dir={orphanSortDir}
+                onSort={handleOrphanSort}
+              />
+              <SortHeader
+                label="未动"
+                column="stale"
+                activeColumn={orphanSortKey}
+                dir={orphanSortDir}
+                onSort={handleOrphanSort}
+                align="right"
+              />
+              <SortHeader
+                label="大小"
+                column="size"
+                activeColumn={orphanSortKey}
+                dir={orphanSortDir}
+                onSort={handleOrphanSort}
+                align="right"
+              />
               <span />
             </div>
 
@@ -1061,9 +1142,27 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
 
           <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
             <div className="grid grid-cols-[1fr_108px_92px_148px] px-4 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-              <span>自启项 / 后台守护程序</span>
-              <span>分类</span>
-              <span>状态</span>
+              <SortHeader
+                label="自启项 / 后台守护程序"
+                column="name"
+                activeColumn={startupSortKey}
+                dir={startupSortDir}
+                onSort={handleStartupSort}
+              />
+              <SortHeader
+                label="分类"
+                column="kind"
+                activeColumn={startupSortKey}
+                dir={startupSortDir}
+                onSort={handleStartupSort}
+              />
+              <SortHeader
+                label="状态"
+                column="status"
+                activeColumn={startupSortKey}
+                dir={startupSortDir}
+                onSort={handleStartupSort}
+              />
               <span className="text-right">修改与操作</span>
             </div>
 

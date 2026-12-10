@@ -14,6 +14,7 @@ import {
 import { DevAiRadarResult, TrashItemResult } from "../types";
 import { formatBytes } from "../format";
 import { useSmartSelection } from "../hooks/useSmartSelection";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 interface RadarViewProps {
   onRevealPath: (path: string) => void;
@@ -31,6 +32,17 @@ export const RadarView: React.FC<RadarViewProps> = ({
   const [staleDays, setStaleDays] = useState<number>(14);
   const [onlyZombies, setOnlyZombies] = useState(false);
   const [trashing, setTrashing] = useState(false);
+  const [search, setSearch] = useState("");
+  const [sortKey, setSortKey] = useState<"size" | "stale" | "name" | "kind">("size");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+
+  const handleSort = (col: "size" | "stale" | "name" | "kind") => {
+    const next = nextSortState(sortKey, sortDir, col, (k) =>
+      k === "size" || k === "stale" ? "desc" : "asc"
+    );
+    setSortKey(next.key);
+    setSortDir(next.dir);
+  };
 
   const runScan = useCallback(
     async (days = staleDays) => {
@@ -57,8 +69,34 @@ export const RadarView: React.FC<RadarViewProps> = ({
 
   const visibleBuilds = useMemo(() => {
     const list = data?.zombie_builds ?? [];
-    return onlyZombies ? list.filter((b) => b.is_zombie) : list;
-  }, [data, onlyZombies]);
+    const q = search.trim().toLowerCase();
+    const filtered = list.filter((b) => {
+      if (onlyZombies && !b.is_zombie) return false;
+      if (
+        q &&
+        !b.project_name.toLowerCase().includes(q) &&
+        !b.artifact_name.toLowerCase().includes(q) &&
+        !b.path.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const m = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (sortKey) {
+        case "stale":
+          return (a.days_stale - b.days_stale) * m || b.size_bytes - a.size_bytes;
+        case "name":
+          return a.project_name.localeCompare(b.project_name) * m;
+        case "kind":
+          return a.artifact_kind.localeCompare(b.artifact_kind) * m || b.size_bytes - a.size_bytes;
+        case "size":
+        default:
+          return (a.size_bytes - b.size_bytes) * m;
+      }
+    });
+  }, [data, onlyZombies, search, sortKey, sortDir]);
 
   const buildPaths = useMemo(() => visibleBuilds.map((b) => b.path), [visibleBuilds]);
   const buildSel = useSmartSelection(buildPaths);
@@ -273,9 +311,23 @@ export const RadarView: React.FC<RadarViewProps> = ({
             >
               仅看僵尸 (&ge;{staleDays}天未改)
             </button>
+
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="筛项目名或路径..."
+              className="px-2 py-0.5 text-[11px] w-36 rounded bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-violet-500/50"
+            />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 text-[11px]">
+              <SortHeader label="项目" column="name" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+              <SortHeader label="类型" column="kind" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+              <SortHeader label="未动天数" column="stale" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+              <SortHeader label="大小" column="size" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+            </div>
             {buildSel.selectedCount > 0 && (
               <button
                 onClick={handleTrashSelectedBuilds}

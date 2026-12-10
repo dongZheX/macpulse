@@ -1,6 +1,6 @@
 [package]
 name = "macpulse-app"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 
@@ -25,6 +25,7 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSUserDefaults", 
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
+    "NSBitmapImageRep",
     "NSButton",
     "NSColor",
     "NSControl",
@@ -32,7 +33,10 @@ objc2-app-kit = { version = "0.3", features = [
     "NSFont",
     "NSGraphics",
     "NSImage",
+    "NSImageRep",
     "NSImageView",
+    "NSMenu",
+    "NSMenuItem",
     "NSPanel",
     "NSResponder",
     "NSRunningApplication",

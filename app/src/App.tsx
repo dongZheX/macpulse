@@ -55,15 +55,18 @@ export function App() {
   useEffect(() => {
     const onDocVis = () => setWindowVisible(!document.hidden);
     document.addEventListener("visibilitychange", onDocVis);
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     listen<boolean>("macpulse-visibility", (ev) => {
       setWindowVisible(Boolean(ev.payload));
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       document.removeEventListener("visibilitychange", onDocVis);
       unlisten?.();
     };
@@ -112,6 +115,7 @@ export function App() {
 
   // Global real-time deletion progress listener (covers Trash, Permanent Delete, Empty Trash, App Uninstall)
   useEffect(() => {
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     let hideTimer: ReturnType<typeof setTimeout> | null = null;
     listen<DeleteProgressEvent>("macpulse-delete-progress", (ev) => {
@@ -126,10 +130,12 @@ export function App() {
       }
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlisten = fn;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       unlisten?.();
       if (hideTimer) clearTimeout(hideTimer);
     };
@@ -184,14 +190,15 @@ export function App() {
     }
   }, [portFilter]);
 
-  // Initial load
+  // One-time mount load (avoids re-firing toolbox subprocesses & fetchSystem on portFilter keystrokes)
   useEffect(() => {
-    fetchSystem();
-    fetchPorts();
+    invoke<PortEntry[]>("get_listening_ports", { filter: null })
+      .then((list) => setPorts(list))
+      .catch(() => {});
     invoke<ToolboxState>("get_toolbox_state_cmd")
       .then((s) => setLidActive(s.lid_sleep_disabled))
       .catch(() => {});
-  }, [fetchSystem, fetchPorts]);
+  }, []);
 
   // Poll system metrics every 1.5s only while window is visible and unpaused
   useEffect(() => {
@@ -572,6 +579,7 @@ export function App() {
           {tab === "ports" && (
             <PortsTab
               ports={ports}
+              active={!paused && windowVisible}
               filter={portFilter}
               onFilterChange={setPortFilter}
               onRefresh={fetchPorts}

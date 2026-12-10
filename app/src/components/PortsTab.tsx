@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Copy,
@@ -13,9 +13,11 @@ import {
 } from "lucide-react";
 import { OutboundConn, PortEntry } from "../types";
 import { formatBytes } from "../format";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 interface PortsTabProps {
   ports: PortEntry[];
+  active: boolean;
   filter: string;
   onFilterChange: (q: string) => void;
   onRefresh: () => void;
@@ -30,6 +32,7 @@ type NetMode = "listening" | "outbound";
 
 export const PortsTab: React.FC<PortsTabProps> = ({
   ports,
+  active,
   filter,
   onFilterChange,
   onRefresh,
@@ -41,12 +44,50 @@ export const PortsTab: React.FC<PortsTabProps> = ({
 }) => {
   const [mode, setMode] = useState<NetMode>("listening");
   const [devOnly, setDevOnly] = useState(false);
+  const [confirmKillKey, setConfirmKillKey] = useState<string | null>(null);
 
-  // Outbound connections state
+  // Listening ports sort state
+  const [portSortKey, setPortSortKey] = useState<"port" | "tag" | "process" | "memory" | "cwd">("port");
+  const [portSortDir, setPortSortDir] = useState<SortDir>("asc");
+
+  // Outbound connections state & sort
   const [outbound, setOutbound] = useState<OutboundConn[]>([]);
   const [outboundFilter, setOutboundFilter] = useState("");
   const [externalOnly, setExternalOnly] = useState(true);
   const [loadingOutbound, setLoadingOutbound] = useState(false);
+  const [outSortKey, setOutSortKey] = useState<"app" | "pid" | "remote" | "memory">("memory");
+  const [outSortDir, setOutSortDir] = useState<SortDir>("desc");
+
+  useEffect(() => {
+    if (!confirmKillKey) return;
+    const t = setTimeout(() => setConfirmKillKey(null), 3500);
+    return () => clearTimeout(t);
+  }, [confirmKillKey]);
+
+  const guardedForceKill = (key: string, run: () => void) => {
+    if (confirmKillKey === key) {
+      setConfirmKillKey(null);
+      run();
+    } else {
+      setConfirmKillKey(key);
+    }
+  };
+
+  const handlePortSort = (col: "port" | "tag" | "process" | "memory" | "cwd") => {
+    const next = nextSortState(portSortKey, portSortDir, col, (k) =>
+      k === "memory" || k === "tag" ? "desc" : "asc"
+    );
+    setPortSortKey(next.key);
+    setPortSortDir(next.dir);
+  };
+
+  const handleOutSort = (col: "app" | "pid" | "remote" | "memory") => {
+    const next = nextSortState(outSortKey, outSortDir, col, (k) =>
+      k === "memory" ? "desc" : "asc"
+    );
+    setOutSortKey(next.key);
+    setOutSortDir(next.dir);
+  };
 
   const fetchOutbound = useCallback(async () => {
     setLoadingOutbound(true);
@@ -63,18 +104,53 @@ export const PortsTab: React.FC<PortsTabProps> = ({
   }, [outboundFilter]);
 
   useEffect(() => {
-    if (mode !== "outbound") return;
+    if (mode !== "outbound" || !active) return;
     fetchOutbound();
     const id = setInterval(fetchOutbound, 3000);
     return () => clearInterval(id);
-  }, [mode, fetchOutbound]);
+  }, [mode, active, fetchOutbound]);
 
-  const visiblePorts = devOnly ? ports.filter((p) => p.is_dev) : ports;
+  const visiblePorts = useMemo(() => {
+    const list = devOnly ? ports.filter((p) => p.is_dev) : ports;
+    const m = portSortDir === "asc" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      switch (portSortKey) {
+        case "tag":
+          return (Number(a.is_dev) - Number(b.is_dev)) * m || a.port - b.port;
+        case "process":
+          return (a.app_name ?? a.process_name).localeCompare(b.app_name ?? b.process_name) * m;
+        case "memory":
+          return (a.memory_bytes - b.memory_bytes) * m;
+        case "cwd":
+          return (a.cwd ?? a.cmd).localeCompare(b.cwd ?? b.cmd) * m;
+        case "port":
+        default:
+          return (a.port - b.port) * m;
+      }
+    });
+  }, [ports, devOnly, portSortKey, portSortDir]);
   const devCount = ports.filter((p) => p.is_dev).length;
 
-  const visibleOutbound = externalOnly
-    ? outbound.filter((c) => !c.is_local_loopback)
-    : outbound;
+  const visibleOutbound = useMemo(() => {
+    const list = externalOnly ? outbound.filter((c) => !c.is_local_loopback) : outbound;
+    const m = outSortDir === "asc" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      switch (outSortKey) {
+        case "app":
+          return (a.app_name ?? a.process_name).localeCompare(b.app_name ?? b.process_name) * m;
+        case "pid":
+          return (a.pid - b.pid) * m;
+        case "remote":
+          return (
+            `${a.remote_addr}:${a.remote_port}`.localeCompare(`${b.remote_addr}:${b.remote_port}`) *
+            m
+          );
+        case "memory":
+        default:
+          return (a.memory_bytes - b.memory_bytes) * m;
+      }
+    });
+  }, [outbound, externalOnly, outSortKey, outSortDir]);
   const externalCount = outbound.filter((c) => !c.is_local_loopback).length;
 
   return (
@@ -177,12 +253,45 @@ export const PortsTab: React.FC<PortsTabProps> = ({
       {mode === "listening" && (
         <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
           <div className="grid grid-cols-[88px_56px_150px_76px_1fr_124px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-            <span>PORT</span>
-            <span>TAG</span>
-            <span>PROCESS / PID</span>
-            <span className="text-right">MEM</span>
-            <span className="pl-3">PROJECT DIR / COMMAND</span>
-            <span className="text-right">ACTIONS</span>
+            <SortHeader
+              label="端口"
+              column="port"
+              activeColumn={portSortKey}
+              dir={portSortDir}
+              onSort={handlePortSort}
+            />
+            <SortHeader
+              label="类型"
+              column="tag"
+              activeColumn={portSortKey}
+              dir={portSortDir}
+              onSort={handlePortSort}
+            />
+            <SortHeader
+              label="进程 / PID"
+              column="process"
+              activeColumn={portSortKey}
+              dir={portSortDir}
+              onSort={handlePortSort}
+            />
+            <SortHeader
+              label="内存"
+              column="memory"
+              activeColumn={portSortKey}
+              dir={portSortDir}
+              onSort={handlePortSort}
+              align="right"
+            />
+            <div className="pl-3">
+              <SortHeader
+                label="项目目录 / 命令"
+                column="cwd"
+                activeColumn={portSortKey}
+                dir={portSortDir}
+                onSort={handlePortSort}
+              />
+            </div>
+            <span className="text-right">操作</span>
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
@@ -275,11 +384,21 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                       <XCircle className="w-3.5 h-3.5" />
                     </button>
                     <button
-                      title={`Force Kill :${p.port} (SIGKILL)`}
-                      onClick={() => onKillPort(p, true)}
-                      className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                      title={`强杀 :${p.port} (SIGKILL，需二次点击确认)`}
+                      onClick={() =>
+                        guardedForceKill(`port:${p.pid}:${p.port}`, () => onKillPort(p, true))
+                      }
+                      className={`p-1 rounded transition cursor-pointer ${
+                        confirmKillKey === `port:${p.pid}:${p.port}`
+                          ? "bg-rose-500 text-white font-semibold px-1.5 text-[10px]"
+                          : "hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
+                      }`}
                     >
-                      <Skull className="w-3.5 h-3.5" />
+                      {confirmKillKey === `port:${p.pid}:${p.port}` ? (
+                        "强杀?"
+                      ) : (
+                        <Skull className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -293,10 +412,35 @@ export const PortsTab: React.FC<PortsTabProps> = ({
       {mode === "outbound" && (
         <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
           <div className="grid grid-cols-[180px_70px_1fr_76px_94px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-            <span>应用 / 进程</span>
-            <span>PID</span>
-            <span>远程目标地址 (ESTABLISHED)</span>
-            <span className="text-right">内存</span>
+            <SortHeader
+              label="应用 / 进程"
+              column="app"
+              activeColumn={outSortKey}
+              dir={outSortDir}
+              onSort={handleOutSort}
+            />
+            <SortHeader
+              label="PID"
+              column="pid"
+              activeColumn={outSortKey}
+              dir={outSortDir}
+              onSort={handleOutSort}
+            />
+            <SortHeader
+              label="远程目标地址 (ESTABLISHED)"
+              column="remote"
+              activeColumn={outSortKey}
+              dir={outSortDir}
+              onSort={handleOutSort}
+            />
+            <SortHeader
+              label="内存"
+              column="memory"
+              activeColumn={outSortKey}
+              dir={outSortDir}
+              onSort={handleOutSort}
+              align="right"
+            />
             <span className="text-right">操作</span>
           </div>
 
@@ -354,11 +498,23 @@ export const PortsTab: React.FC<PortsTabProps> = ({
                         <XCircle className="w-3.5 h-3.5" />
                       </button>
                       <button
-                        title={`强杀进程 ${displayName} (SIGKILL)`}
-                        onClick={() => onKillPid(c.pid, displayName, true)}
-                        className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                        title={`强杀进程 ${displayName} (SIGKILL，需二次点击确认)`}
+                        onClick={() =>
+                          guardedForceKill(`out:${c.pid}:${remote}`, () =>
+                            onKillPid(c.pid, displayName, true)
+                          )
+                        }
+                        className={`p-1 rounded transition cursor-pointer ${
+                          confirmKillKey === `out:${c.pid}:${remote}`
+                            ? "bg-rose-500 text-white font-semibold px-1.5 text-[10px]"
+                            : "hover:bg-rose-500/20 text-slate-400 hover:text-rose-400"
+                        }`}
                       >
-                        <Skull className="w-3.5 h-3.5" />
+                        {confirmKillKey === `out:${c.pid}:${remote}` ? (
+                          "强杀?"
+                        ) : (
+                          <Skull className="w-3.5 h-3.5" />
+                        )}
                       </button>
                     </div>
                   </div>

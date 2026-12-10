@@ -41,6 +41,7 @@ import { formatBytes } from "../format";
 import { useSmartSelection } from "../hooks/useSmartSelection";
 import { XrayView } from "./XrayView";
 import { RadarView } from "./RadarView";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 interface DiskCleanTabProps {
   onRevealPath: (path: string) => void;
@@ -178,11 +179,53 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
   const [diskLoading, setDiskLoading] = useState(false);
   const [navStack, setNavStack] = useState<DiskNode[]>([]);
 
+  // Per-table column sort states across all 5 DiskClean tables
+  const [cleanSortKey, setCleanSortKey] = useState<"name" | "category" | "safety" | "stale" | "size">("size");
+  const [cleanSortDir, setCleanSortDir] = useState<SortDir>("desc");
+  const [typeSortKey, setTypeSortKey] = useState<"name" | "stale" | "size">("size");
+  const [typeSortDir, setTypeSortDir] = useState<SortDir>("desc");
+  const [largeSortKey, setLargeSortKey] = useState<"name" | "kind" | "stale" | "size">("size");
+  const [largeSortDir, setLargeSortDir] = useState<SortDir>("desc");
+  const [tinySortKey, setTinySortKey] = useState<"name" | "count" | "avg" | "size" | "stale">("count");
+  const [tinySortDir, setTinySortDir] = useState<SortDir>("desc");
+  const [expSortKey, setExpSortKey] = useState<"name" | "files" | "size">("size");
+  const [expSortDir, setExpSortDir] = useState<SortDir>("desc");
+
+  const handleCleanSort = (col: "name" | "category" | "safety" | "stale" | "size") => {
+    const next = nextSortState(cleanSortKey, cleanSortDir, col, (k) =>
+      k === "size" || k === "stale" ? "desc" : "asc"
+    );
+    setCleanSortKey(next.key);
+    setCleanSortDir(next.dir);
+  };
+  const handleTypeSort = (col: "name" | "stale" | "size") => {
+    const next = nextSortState(typeSortKey, typeSortDir, col, (k) => (k === "name" ? "asc" : "desc"));
+    setTypeSortKey(next.key);
+    setTypeSortDir(next.dir);
+  };
+  const handleLargeSort = (col: "name" | "kind" | "stale" | "size") => {
+    const next = nextSortState(largeSortKey, largeSortDir, col, (k) =>
+      k === "size" || k === "stale" ? "desc" : "asc"
+    );
+    setLargeSortKey(next.key);
+    setLargeSortDir(next.dir);
+  };
+  const handleTinySort = (col: "name" | "count" | "avg" | "size" | "stale") => {
+    const next = nextSortState(tinySortKey, tinySortDir, col, (k) => (k === "name" ? "asc" : "desc"));
+    setTinySortKey(next.key);
+    setTinySortDir(next.dir);
+  };
+  const handleExpSort = (col: "name" | "files" | "size") => {
+    const next = nextSortState(expSortKey, expSortDir, col, (k) => (k === "name" ? "asc" : "desc"));
+    setExpSortKey(next.key);
+    setExpSortDir(next.dir);
+  };
+
   // Derived filtered lists + smart selection hooks (declared before callbacks that clear them)
   const visibleCleanItems = useMemo(() => {
     if (!cleanData) return [];
     const q = cleanSearch.trim().toLowerCase();
-    return cleanData.items.filter((i) => {
+    const filtered = cleanData.items.filter((i) => {
       if (cleanCategory !== "all" && i.category !== cleanCategory) return false;
       if (
         q &&
@@ -194,7 +237,24 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
       }
       return true;
     });
-  }, [cleanData, cleanCategory, cleanSearch]);
+    const m = cleanSortDir === "asc" ? 1 : -1;
+    const safetyRank: Record<SafetyLevel, number> = { recommended: 0, review: 1, caution: 2 };
+    return [...filtered].sort((a, b) => {
+      switch (cleanSortKey) {
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "category":
+          return a.category.localeCompare(b.category) * m || b.size_bytes - a.size_bytes;
+        case "safety":
+          return ((safetyRank[a.safety] ?? 2) - (safetyRank[b.safety] ?? 2)) * m || b.size_bytes - a.size_bytes;
+        case "stale":
+          return ((a.modified_days_ago ?? -1) - (b.modified_days_ago ?? -1)) * m;
+        case "size":
+        default:
+          return (a.size_bytes - b.size_bytes) * m;
+      }
+    });
+  }, [cleanData, cleanCategory, cleanSearch, cleanSortKey, cleanSortDir]);
 
   const cleanSel = useSmartSelection(
     useMemo(() => visibleCleanItems.map((i) => i.path), [visibleCleanItems])
@@ -220,11 +280,20 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
   const visibleTypeFiles = useMemo(() => {
     if (!activeBucket) return [];
     const q = typeSearch.trim().toLowerCase();
-    if (!q) return activeBucket.files;
-    return activeBucket.files.filter(
-      (f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)
-    );
-  }, [activeBucket, typeSearch]);
+    const filtered = q
+      ? activeBucket.files.filter(
+          (f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)
+        )
+      : activeBucket.files;
+    const m = typeSortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      if (typeSortKey === "name") return a.name.localeCompare(b.name) * m;
+      if (typeSortKey === "stale") {
+        return ((a.modified_days_ago ?? -1) - (b.modified_days_ago ?? -1)) * m;
+      }
+      return (a.size_bytes - b.size_bytes) * m;
+    });
+  }, [activeBucket, typeSearch, typeSortKey, typeSortDir]);
 
   const typeSel = useSmartSelection(
     useMemo(() => visibleTypeFiles.map((f) => f.path), [visibleTypeFiles])
@@ -242,7 +311,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
     if (!insights) return [];
     const minBytes = largeMinMb * 1024 * 1024;
     const q = largeSearch.trim().toLowerCase();
-    return insights.large_files.filter((f) => {
+    const filtered = insights.large_files.filter((f) => {
       if (f.size_bytes < minBytes) return false;
       if (largeKindFilter !== "all" && f.kind !== largeKindFilter) return false;
       if (largeOlderDays !== null && (f.modified_days_ago ?? 0) < largeOlderDays) {
@@ -253,7 +322,21 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
       }
       return true;
     });
-  }, [insights, largeMinMb, largeKindFilter, largeOlderDays, largeSearch]);
+    const m = largeSortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (largeSortKey) {
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "kind":
+          return a.kind.localeCompare(b.kind) * m || b.size_bytes - a.size_bytes;
+        case "stale":
+          return ((a.modified_days_ago ?? -1) - (b.modified_days_ago ?? -1)) * m;
+        case "size":
+        default:
+          return (a.size_bytes - b.size_bytes) * m;
+      }
+    });
+  }, [insights, largeMinMb, largeKindFilter, largeOlderDays, largeSearch, largeSortKey, largeSortDir]);
 
   const largeSel = useSmartSelection(
     useMemo(() => visibleLargeFiles.map((f) => f.path), [visibleLargeFiles])
@@ -270,14 +353,30 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
   const visibleTinyDirs = useMemo(() => {
     if (!insights) return [];
     const q = tinySearch.trim().toLowerCase();
-    return insights.fragmented_dirs.filter((d) => {
+    const filtered = insights.fragmented_dirs.filter((d) => {
       if (d.tiny_file_count < tinyMinFiles) return false;
       if (q && !d.name.toLowerCase().includes(q) && !d.path.toLowerCase().includes(q)) {
         return false;
       }
       return true;
     });
-  }, [insights, tinyMinFiles, tinySearch]);
+    const m = tinySortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (tinySortKey) {
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "avg":
+          return (a.avg_file_bytes - b.avg_file_bytes) * m;
+        case "size":
+          return (a.total_bytes - b.total_bytes) * m;
+        case "stale":
+          return ((a.modified_days_ago ?? -1) - (b.modified_days_ago ?? -1)) * m;
+        case "count":
+        default:
+          return (a.tiny_file_count - b.tiny_file_count) * m;
+      }
+    });
+  }, [insights, tinyMinFiles, tinySearch, tinySortKey, tinySortDir]);
 
   const tinySel = useSmartSelection(
     useMemo(() => visibleTinyDirs.map((d) => d.path), [visibleTinyDirs])
@@ -890,16 +989,43 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                 )}
               </div>
               <span />
-              <span>
-                缓存 / 构建产物{" "}
-                <span className="font-normal text-slate-500">
-                  (已选 {cleanSel.selectedCount}/{visibleCleanItems.length} · 拖动复选框刷选 / Shift连选)
-                </span>
-              </span>
-              <span>分类</span>
-              <span>安全建议</span>
-              <span className="text-right">未动</span>
-              <span className="text-right">大小</span>
+              <SortHeader
+                label={`缓存 / 构建产物 (${cleanSel.selectedCount}/${visibleCleanItems.length})`}
+                column="name"
+                activeColumn={cleanSortKey}
+                dir={cleanSortDir}
+                onSort={handleCleanSort}
+              />
+              <SortHeader
+                label="分类"
+                column="category"
+                activeColumn={cleanSortKey}
+                dir={cleanSortDir}
+                onSort={handleCleanSort}
+              />
+              <SortHeader
+                label="安全建议"
+                column="safety"
+                activeColumn={cleanSortKey}
+                dir={cleanSortDir}
+                onSort={handleCleanSort}
+              />
+              <SortHeader
+                label="未动"
+                column="stale"
+                activeColumn={cleanSortKey}
+                dir={cleanSortDir}
+                onSort={handleCleanSort}
+                align="right"
+              />
+              <SortHeader
+                label="大小"
+                column="size"
+                activeColumn={cleanSortKey}
+                dir={cleanSortDir}
+                onSort={handleCleanSort}
+                align="right"
+              />
               <span />
             </div>
 
@@ -1231,11 +1357,29 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                           typeSel.toggleAll
                         )}
                       </div>
-                      <span>
-                        文件 (已选 {typeSel.selectedCount}/{visibleTypeFiles.length} · Shift连选 / 拖动刷选)
-                      </span>
-                      <span className="text-right">未动</span>
-                      <span className="text-right">大小</span>
+                      <SortHeader
+                        label={`文件 (${typeSel.selectedCount}/${visibleTypeFiles.length})`}
+                        column="name"
+                        activeColumn={typeSortKey}
+                        dir={typeSortDir}
+                        onSort={handleTypeSort}
+                      />
+                      <SortHeader
+                        label="未动"
+                        column="stale"
+                        activeColumn={typeSortKey}
+                        dir={typeSortDir}
+                        onSort={handleTypeSort}
+                        align="right"
+                      />
+                      <SortHeader
+                        label="大小"
+                        column="size"
+                        activeColumn={typeSortKey}
+                        dir={typeSortDir}
+                        onSort={handleTypeSort}
+                        align="right"
+                      />
                       <span />
                     </div>
 
@@ -1403,12 +1547,36 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                   largeSel.toggleAll
                 )}
               </div>
-              <span>
-                大文件 (已选 {largeSel.selectedCount}/{visibleLargeFiles.length} · Shift连选 / 拖动刷选)
-              </span>
-              <span>类型</span>
-              <span className="text-right">未动</span>
-              <span className="text-right">大小</span>
+              <SortHeader
+                label={`大文件 (${largeSel.selectedCount}/${visibleLargeFiles.length})`}
+                column="name"
+                activeColumn={largeSortKey}
+                dir={largeSortDir}
+                onSort={handleLargeSort}
+              />
+              <SortHeader
+                label="类型"
+                column="kind"
+                activeColumn={largeSortKey}
+                dir={largeSortDir}
+                onSort={handleLargeSort}
+              />
+              <SortHeader
+                label="未动"
+                column="stale"
+                activeColumn={largeSortKey}
+                dir={largeSortDir}
+                onSort={handleLargeSort}
+                align="right"
+              />
+              <SortHeader
+                label="大小"
+                column="size"
+                activeColumn={largeSortKey}
+                dir={largeSortDir}
+                onSort={handleLargeSort}
+                align="right"
+              />
               <span />
             </div>
 
@@ -1548,13 +1716,45 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                   tinySel.toggleAll
                 )}
               </div>
-              <span>
-                碎文件聚集目录 (已选 {tinySel.selectedCount}/{visibleTinyDirs.length} · Shift连选 / 拖动刷选)
-              </span>
-              <span className="text-right">碎文件数</span>
-              <span className="text-right">平均大小</span>
-              <span className="text-right">总占用</span>
-              <span className="text-right">未动</span>
+              <SortHeader
+                label={`碎文件聚集目录 (${tinySel.selectedCount}/${visibleTinyDirs.length})`}
+                column="name"
+                activeColumn={tinySortKey}
+                dir={tinySortDir}
+                onSort={handleTinySort}
+              />
+              <SortHeader
+                label="碎文件数"
+                column="count"
+                activeColumn={tinySortKey}
+                dir={tinySortDir}
+                onSort={handleTinySort}
+                align="right"
+              />
+              <SortHeader
+                label="平均大小"
+                column="avg"
+                activeColumn={tinySortKey}
+                dir={tinySortDir}
+                onSort={handleTinySort}
+                align="right"
+              />
+              <SortHeader
+                label="总占用"
+                column="size"
+                activeColumn={tinySortKey}
+                dir={tinySortDir}
+                onSort={handleTinySort}
+                align="right"
+              />
+              <SortHeader
+                label="未动"
+                column="stale"
+                activeColumn={tinySortKey}
+                dir={tinySortDir}
+                onSort={handleTinySort}
+                align="right"
+              />
               <span className="text-right">操作</span>
             </div>
 
@@ -1890,14 +2090,47 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
 
               <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
                 <div className="grid grid-cols-[1fr_110px_70px_86px_74px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-                  <span>名称</span>
-                  <span>占比</span>
-                  <span className="text-right">文件数</span>
-                  <span className="text-right">大小</span>
+                  <SortHeader
+                    label="名称"
+                    column="name"
+                    activeColumn={expSortKey}
+                    dir={expSortDir}
+                    onSort={handleExpSort}
+                  />
+                  <SortHeader
+                    label="占比"
+                    column="size"
+                    activeColumn={expSortKey}
+                    dir={expSortDir}
+                    onSort={handleExpSort}
+                  />
+                  <SortHeader
+                    label="文件数"
+                    column="files"
+                    activeColumn={expSortKey}
+                    dir={expSortDir}
+                    onSort={handleExpSort}
+                    align="right"
+                  />
+                  <SortHeader
+                    label="大小"
+                    column="size"
+                    activeColumn={expSortKey}
+                    dir={expSortDir}
+                    onSort={handleExpSort}
+                    align="right"
+                  />
                   <span className="text-right">操作</span>
                 </div>
                 <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
-                  {currentNode.children.map((child) => {
+                  {[...currentNode.children]
+                    .sort((a, b) => {
+                      const m = expSortDir === "asc" ? 1 : -1;
+                      if (expSortKey === "name") return a.name.localeCompare(b.name) * m;
+                      if (expSortKey === "files") return (a.file_count - b.file_count) * m;
+                      return (a.size_bytes - b.size_bytes) * m;
+                    })
+                    .map((child) => {
                     const share =
                       currentNode.size_bytes > 0
                         ? (child.size_bytes / currentNode.size_bytes) * 100

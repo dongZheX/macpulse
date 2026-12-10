@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { AppGroup, ProcessCategory, ProcessSnapshot } from "../types";
 import { formatBytes } from "../format";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 const PROTECTED_CORE_PROCS = new Set([
   "kernel_task",
@@ -72,6 +73,26 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
   const [category, setCategory] = useState<"all" | ProcessCategory>("all");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [confirmAction, setConfirmAction] = useState<string | null>(null);
+  const [sortCol, setSortCol] = useState<"name" | "category" | "count" | "cpu" | "memory">(sort);
+  const [sortDir, setSortDir] = useState<SortDir>(sort === "name" ? "asc" : "desc");
+
+  useEffect(() => {
+    if (sortCol !== "category" && sort !== sortCol) {
+      setSortCol(sort);
+      setSortDir(sort === "name" ? "asc" : "desc");
+    }
+  }, [sort]);
+
+  const handleColumnSort = (col: "name" | "category" | "count" | "cpu" | "memory") => {
+    const next = nextSortState(sortCol, sortDir, col, (k) =>
+      k === "name" || k === "category" ? "asc" : "desc"
+    );
+    setSortCol(next.key);
+    setSortDir(next.dir);
+    if (col !== "category" && col !== sort) {
+      onSortChange(col);
+    }
+  };
 
   useEffect(() => {
     if (!confirmAction) return;
@@ -88,9 +109,29 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
     }
   };
 
-  const groups = (snapshot?.groups ?? []).filter(
-    (g) => category === "all" || g.category === category
-  );
+  const groups = useMemo(() => {
+    const filtered = (snapshot?.groups ?? []).filter(
+      (g) => category === "all" || g.category === category
+    );
+    const mult = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (sortCol) {
+        case "name":
+          return a.name.localeCompare(b.name) * mult;
+        case "category": {
+          const cmp = a.category.localeCompare(b.category);
+          return cmp !== 0 ? cmp * mult : (b.cpu_percent - a.cpu_percent);
+        }
+        case "count":
+          return (a.process_count - b.process_count) * mult || b.memory_bytes - a.memory_bytes;
+        case "memory":
+          return (a.memory_bytes - b.memory_bytes) * mult;
+        case "cpu":
+        default:
+          return (a.cpu_percent - b.cpu_percent) * mult || b.memory_bytes - a.memory_bytes;
+      }
+    });
+  }, [snapshot, category, sortCol, sortDir]);
 
   const toggleExpand = (id: string) => {
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -157,14 +198,15 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
             ).map((s) => (
               <button
                 key={s.id}
-                onClick={() => onSortChange(s.id)}
+                onClick={() => handleColumnSort(s.id)}
                 className={`px-2 py-1 rounded-md transition cursor-pointer ${
-                  sort === s.id
+                  sortCol === s.id
                     ? "bg-cyan-500/20 text-cyan-200 font-medium"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
                 {s.label}
+                {sortCol === s.id ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
               </button>
             ))}
           </div>
@@ -174,12 +216,45 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
       {/* Table */}
       <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
         <div className="grid grid-cols-[1fr_68px_62px_84px_98px_132px] px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-          <span>APPLICATION / PROCESS TREE</span>
-          <span>TYPE</span>
-          <span className="text-right">PROCS</span>
-          <span className="text-right">CPU %</span>
-          <span className="text-right">MEMORY</span>
-          <span className="text-right">ACTIONS</span>
+          <SortHeader
+            label="应用 / 进程树"
+            column="name"
+            activeColumn={sortCol}
+            dir={sortDir}
+            onSort={handleColumnSort}
+          />
+          <SortHeader
+            label="类型"
+            column="category"
+            activeColumn={sortCol}
+            dir={sortDir}
+            onSort={handleColumnSort}
+          />
+          <SortHeader
+            label="进程数"
+            column="count"
+            activeColumn={sortCol}
+            dir={sortDir}
+            onSort={handleColumnSort}
+            align="right"
+          />
+          <SortHeader
+            label="CPU %"
+            column="cpu"
+            activeColumn={sortCol}
+            dir={sortDir}
+            onSort={handleColumnSort}
+            align="right"
+          />
+          <SortHeader
+            label="内存"
+            column="memory"
+            activeColumn={sortCol}
+            dir={sortDir}
+            onSort={handleColumnSort}
+            align="right"
+          />
+          <span className="text-right">操作</span>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
@@ -350,7 +425,15 @@ export const ProcessesTab: React.FC<ProcessesTabProps> = ({
                 {/* Expanded child processes */}
                 {isOpen && (
                   <div className="bg-black/25 border-t border-white/[0.04] divide-y divide-white/[0.03]">
-                    {g.processes.slice(0, 25).map((p) => (
+                    {[...g.processes]
+                      .sort((a, b) => {
+                        const m = sortDir === "asc" ? 1 : -1;
+                        if (sortCol === "name") return a.name.localeCompare(b.name) * m;
+                        if (sortCol === "memory") return (a.memory_bytes - b.memory_bytes) * m;
+                        return (a.cpu_percent - b.cpu_percent) * m || b.memory_bytes - a.memory_bytes;
+                      })
+                      .slice(0, 25)
+                      .map((p) => (
                       <div
                         key={p.pid}
                         className={`grid grid-cols-[1fr_68px_62px_84px_98px_132px] items-center px-3.5 py-1.5 text-[11px] hover:bg-white/[0.025] ${

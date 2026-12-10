@@ -113,8 +113,8 @@ impl MacPulseEngine {
     }
 
     /// Extended lightweight tray sample including cached APFS disk free/percent,
-    /// zero-subprocess memory pressure, and 30s-cached battery percent.
-    pub fn tray_vitals_extended(&mut self) -> (f32, f32, u64, f32, Option<u8>, bool) {
+    /// zero-subprocess memory pressure, and optional 30s-cached battery percent (skipped when hidden).
+    pub fn tray_vitals_extended(&mut self, need_battery: bool) -> (f32, f32, u64, f32, Option<u8>, bool) {
         let (cpu_pct, mem_pct, awake) = self.tray_vitals();
         if self
             .last_disk_refresh
@@ -124,8 +124,12 @@ impl MacPulseEngine {
             self.last_disk_refresh = Some(Instant::now());
         }
         let disk = collect_root_disk(&self.disks);
-        let batt = self.battery_cache.get();
-        let batt_pct = if batt.present { batt.percent } else { None };
+        let batt_pct = if need_battery {
+            let batt = self.battery_cache.get();
+            if batt.present { batt.percent } else { None }
+        } else {
+            None
+        };
         (
             cpu_pct,
             mem_pct,
@@ -223,6 +227,7 @@ impl MacPulseEngine {
     }
 
     /// Refresh all running processes and return an App-grouped snapshot.
+    /// Uses targeted `ProcessRefreshKind` (skips unused `environ()`/`root()`/`user()` to save MBs of RAM).
     pub fn process_snapshot(
         &mut self,
         sort: ProcessSort,
@@ -231,7 +236,13 @@ impl MacPulseEngine {
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::everything(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_disk_usage()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_cwd(sysinfo::UpdateKind::OnlyIfNotSet),
         );
         collect_process_snapshot(&self.sys, self.host.logical_cores, sort, filter)
     }
@@ -241,7 +252,11 @@ impl MacPulseEngine {
         self.sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::everything(),
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+                .with_cwd(sysinfo::UpdateKind::OnlyIfNotSet),
         );
         list_listening_ports(&self.sys, filter)
     }

@@ -2,7 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Check, HardDrive, Battery, Cpu, Droplets, PanelRightClose, PanelRightOpen } from "lucide-react";
-import { MenuBarConfig, MenuBarFillMetric, MenuBarPet, SystemSnapshot } from "../types";
+import {
+  MenuBarConfig,
+  MenuBarFillMetric,
+  MenuBarLeftClickMode,
+  MenuBarPet,
+  NotchDisplayStatus,
+  SystemSnapshot,
+} from "../types";
 
 interface MenuBarPickerProps {
   systemSnap: SystemSnapshot | null;
@@ -27,6 +34,12 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
     accessibility_trusted: false,
     hidden_count: 0,
   });
+  const [notchStatus, setNotchStatus] = useState<NotchDisplayStatus>({
+    supported: false,
+    notch_hidden: false,
+    current_resolution: "",
+    alternate_resolution: "",
+  });
   const [cfg, setCfg] = useState<MenuBarConfig>({
     pet: "rabbit",
     fill_metric: "disk",
@@ -36,6 +49,8 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
     organizer_enabled: true,
     organizer_collapsed: false,
     organizer_auto_collapse_secs: 10,
+    left_click_mode: "ice_bar",
+    hover_show_ice_bar: true,
   });
   const ref = useRef<HTMLDivElement>(null);
 
@@ -44,17 +59,30 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
       .then((c) => setCfg(c))
       .catch(() => {});
 
-    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    let unlistenCfg: (() => void) | null = null;
+    let unlistenNotch: (() => void) | null = null;
     listen<MenuBarConfig>("macpulse-menubar-config", (ev) => {
       if (ev.payload) setCfg(ev.payload);
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) fn();
+        else unlistenCfg = fn;
+      })
+      .catch(() => {});
+    listen<NotchDisplayStatus>("macpulse-notch-status", (ev) => {
+      if (ev.payload) setNotchStatus(ev.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenNotch = fn;
       })
       .catch(() => {});
 
     return () => {
-      unlisten?.();
+      cancelled = true;
+      unlistenCfg?.();
+      unlistenNotch?.();
     };
   }, []);
 
@@ -62,6 +90,9 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
     if (!open) return;
     invoke<IceBarStatus>("get_ice_bar_status_cmd")
       .then((s) => setIceStatus(s))
+      .catch(() => {});
+    invoke<NotchDisplayStatus>("get_notch_status_cmd")
+      .then((n) => setNotchStatus(n))
       .catch(() => {});
     const onDocClick = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
@@ -363,6 +394,77 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
                   )}
                 </div>
 
+                {/* Dedicated 1-click toggle button behavior */}
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">左键点独立按钮 ‹</span>
+                  <div className="flex items-center rounded-md bg-white/[0.04] border border-white/[0.08] p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: "ice_bar", label: "🧊 悬浮栏（免刘海）" },
+                        { id: "expand_top", label: "📂 顶部直展" },
+                      ] as { id: MenuBarLeftClickMode; label: string }[]
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        onClick={() =>
+                          updateConfig(
+                            { ...cfg, left_click_mode: opt.id },
+                            opt.id === "expand_top"
+                              ? "已设为：左键独立按钮 ‹ 直接一键展开/收起顶部图标"
+                              : "已设为：左键独立按钮 ‹ 弹出下方毛玻璃悬浮栏 (Ice Bar)"
+                          )
+                        }
+                        className={`px-2 py-0.5 rounded cursor-pointer ${
+                          cfg.left_click_mode === opt.id
+                            ? "bg-cyan-500/25 text-cyan-200 font-semibold"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Native 16:10 120Hz Skip Notch Mode (Say No to Notch) */}
+                {notchStatus.supported && (
+                  <button
+                    onClick={async () => {
+                      try {
+                        const next = await invoke<NotchDisplayStatus>("set_notch_hidden_cmd", {
+                          hide: !notchStatus.notch_hidden,
+                        });
+                        setNotchStatus(next);
+                        onToast(
+                          next.notch_hidden
+                            ? `已跳过刘海屏（${next.current_resolution}），顶部菜单栏全宽无遮挡`
+                            : `已恢复原厂刘海屏（${next.current_resolution}）`
+                        );
+                      } catch (err) {
+                        onToast(String(err));
+                      }
+                    }}
+                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-[11px] transition cursor-pointer ${
+                      notchStatus.notch_hidden
+                        ? "bg-indigo-500/20 border-indigo-400/45 text-indigo-100"
+                        : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] text-slate-200"
+                    }`}
+                  >
+                    <span className="truncate">
+                      🖥️ 跳过刘海屏（16:10 无遮挡）
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ml-2 ${
+                        notchStatus.notch_hidden
+                          ? "bg-indigo-400/30 text-indigo-100"
+                          : "bg-white/[0.06] text-slate-400"
+                      }`}
+                    >
+                      {notchStatus.notch_hidden ? "已跳过" : "关闭"}
+                    </span>
+                  </button>
+                )}
+
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-slate-400">顶部展开后自动收起</span>
                   <div className="flex items-center rounded-md bg-white/[0.04] border border-white/[0.08] p-0.5 font-mono text-[10px]">
@@ -391,11 +493,7 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
 
                 <div className="text-[10px] text-slate-400 bg-white/[0.03] border border-white/[0.06] rounded-lg px-2.5 py-1.5 leading-relaxed space-y-1.5">
                   <div>
-                    <strong>Ice 同款手势</strong>：<strong>左键</strong>点顶部{" "}
-                    <strong>🐇 小兔子</strong> 直接在正下方弹出毛玻璃悬浮图标栏（不受刘海遮挡）；
-                    <strong>右键</strong>点小兔子打开控制菜单；按住{" "}
-                    <kbd className="px-1 rounded bg-white/[0.08] text-slate-200">⌘</kbd>{" "}
-                    可自由拖拽图标进出收纳区。
+                    <strong>刘海屏完美兼容</strong>：<strong>‹</strong> 独立按钮默认左键 <strong>1 下直接弹出下方毛玻璃悬浮栏</strong>（完全无视刘海，显示全部隐藏图标）；右键展开顶部栏。开启上方<strong>「跳过刘海屏」</strong>后顶部栏全宽 1512px 无遮挡！
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-1 pt-0.5">
                     <button

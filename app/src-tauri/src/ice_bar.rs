@@ -1,20 +1,23 @@
 //! Native macOS floating "Ice Bar" secondary menu bar panel.
 //!
-//! Inspired by open-source Ice / Thaw, engineered specifically for macOS 14–26 (Tahoe)
-//! with multi-monitor support, zero-flicker native Retina icons + live unread badges,
-//! and native Accessibility (`AXExtrasMenuBar` `AXPress`) click forwarding.
+//! Engineered specifically for macOS 14–26 (Tahoe) with:
+//! - Strict `autoreleasepool` isolation & RAII `CfRef` (zero ObjC / CoreFoundation leaks!)
+//! - Direct linked `kCGWindow*` statics (zero per-window `CFString` allocation churn)
+//! - 250ms `AXUIElementSetMessagingTimeout` (never stalls 6s on `SIGSTOP`-frozen apps)
+//! - Multi-monitor bundle-ID track scoring + native Retina App Icons & SF Symbols + live badges
+//! - Safe `setReleasedWhenClosed(false)` + leak-proof global & local click dismissal
 
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::{CStr, CString, c_char, c_void};
-    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use block2::RcBlock;
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
     use objc2_app_kit::{
@@ -25,12 +28,12 @@ mod imp {
     };
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSObject, NSString};
-    use tauri::AppHandle;
+    use tauri::{AppHandle, Manager};
 
-    use crate::menubar_hide;
+    use crate::{EngineState, menubar_hide, spawn_open_reaped};
 
     // -------------------------------------------------------------------------
-    // CoreFoundation / CoreGraphics / ApplicationServices C FFI
+    // CoreFoundation / CoreGraphics / ApplicationServices C FFI + RAII Wrapper
     // -------------------------------------------------------------------------
     type CFTypeRef = *const c_void;
     type CFArrayRef = *const c_void;
@@ -42,6 +45,7 @@ mod imp {
     type CGWindowListOption = u32;
     type CGWindowID = u32;
     type CFIndex = isize;
+    type CFTypeID = usize;
 
     const K_CG_WINDOW_LIST_OPTION_ALL: CGWindowListOption = 0;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -51,6 +55,12 @@ mod imp {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        static kCGWindowLayer: CFStringRef;
+        static kCGWindowBounds: CFStringRef;
+        static kCGWindowOwnerPID: CFStringRef;
+        static kCGWindowOwnerName: CFStringRef;
+        static kCGWindowName: CFStringRef;
+
         fn CGWindowListCopyWindowInfo(
             option: CGWindowListOption,
             relative_to_window: CGWindowID,
@@ -64,6 +74,8 @@ mod imp {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: CFTypeRef);
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
         fn CFArrayGetCount(arr: CFArrayRef) -> CFIndex;
         fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: CFIndex) -> CFTypeRef;
         fn CFDictionaryGetValue(dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
@@ -97,24 +109,55 @@ mod imp {
         fn AXIsProcessTrusted() -> bool;
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+        fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
         fn AXUIElementCopyAttributeValue(
             element: AXUIElementRef,
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> i32;
         fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+        fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     }
 
-    fn cf_str(s: &str) -> CFStringRef {
+    /// Null-safe RAII guard ensuring every owned `CFTypeRef` / `AXUIElementRef` is released on drop.
+    struct CfGuard(CFTypeRef);
+
+    impl CfGuard {
+        fn new(ptr: CFTypeRef) -> Self {
+            Self(ptr)
+        }
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+        fn is_null(&self) -> bool {
+            self.0.is_null()
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cf_str(s: &str) -> CfGuard {
         let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
-        unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8) }
+        let p = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        CfGuard::new(p)
     }
 
     unsafe fn cf_string_to_rust(cf: CFTypeRef) -> Option<String> {
         if cf.is_null() {
             return None;
         }
-        let mut buf = [0u8; 512];
+        if unsafe { CFGetTypeID(cf) != CFStringGetTypeID() } {
+            return None;
+        }
+        let mut buf = [0u8; 1024];
         let ok = unsafe {
             CFStringGetCString(
                 cf,
@@ -130,18 +173,19 @@ mod imp {
         Some(cstr.to_string_lossy().into_owned())
     }
 
-    unsafe fn dict_get_i64(dict: CFDictionaryRef, key: &str) -> Option<i64> {
-        let k = cf_str(key);
-        let val = unsafe { CFDictionaryGetValue(dict, k) };
-        unsafe { CFRelease(k) };
+    unsafe fn dict_get_i64_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
         if val.is_null() {
             return None;
         }
         let mut out: i64 = 0;
-        let ok = unsafe {
-            CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, &mut out as *mut i64 as *mut c_void)
-        };
-        if ok {
+        if unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                &mut out as *mut i64 as *mut c_void,
+            )
+        } {
             Some(out)
         } else {
             let mut out32: i32 = 0;
@@ -156,23 +200,43 @@ mod imp {
         }
     }
 
-    unsafe fn dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
-        let k = cf_str(key);
-        let val = unsafe { CFDictionaryGetValue(dict, k) };
-        unsafe { CFRelease(k) };
+    unsafe fn dict_get_string_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<String> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
         unsafe { cf_string_to_rust(val) }
     }
 
-    unsafe fn dict_get_rect(dict: CFDictionaryRef, key: &str) -> Option<CGRect> {
-        let k = cf_str(key);
-        let val = unsafe { CFDictionaryGetValue(dict, k) };
-        unsafe { CFRelease(k) };
+    unsafe fn dict_get_rect_key(dict: CFDictionaryRef, key: CFStringRef) -> Option<CGRect> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
         if val.is_null() {
             return None;
         }
         let mut rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0));
         if unsafe { CGRectMakeWithDictionaryRepresentation(val, &mut rect) } {
             Some(rect)
+        } else {
+            None
+        }
+    }
+
+    fn create_ax_app_with_timeout(pid: i32) -> CfGuard {
+        let g = CfGuard::new(unsafe { AXUIElementCreateApplication(pid) });
+        if !g.is_null() {
+            // 250ms timeout guarantees we NEVER stall for macOS's 6s default on SIGSTOP-frozen apps!
+            unsafe { AXUIElementSetMessagingTimeout(g.as_ptr(), 0.25) };
+        }
+        g
+    }
+
+    fn ax_copy_attr(elem: AXUIElementRef, attr_name: &str) -> Option<CfGuard> {
+        let key = cf_str(attr_name);
+        if key.is_null() {
+            return None;
+        }
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(elem, key.as_ptr(), &mut out) };
+        let guard = CfGuard::new(out);
+        if err == K_AX_ERROR_SUCCESS && !guard.is_null() {
+            Some(guard)
         } else {
             None
         }
@@ -185,20 +249,23 @@ mod imp {
     pub fn request_accessibility_permission() -> bool {
         unsafe {
             let key = cf_str("AXTrustedCheckOptionPrompt");
-            let keys = [key as CFTypeRef];
+            if key.is_null() {
+                return false;
+            }
+            let keys = [key.as_ptr()];
             let vals = [kCFBooleanTrue];
-            let opts = CFDictionaryCreate(
+            let opts = CfGuard::new(CFDictionaryCreate(
                 std::ptr::null(),
                 keys.as_ptr(),
                 vals.as_ptr(),
                 1,
                 &kCFTypeDictionaryKeyCallBacks as *const c_void,
                 &kCFTypeDictionaryValueCallBacks as *const c_void,
-            );
-            let trusted = AXIsProcessTrustedWithOptions(opts);
-            CFRelease(opts);
-            CFRelease(key);
-            trusted
+            ));
+            if opts.is_null() {
+                return false;
+            }
+            AXIsProcessTrustedWithOptions(opts.as_ptr())
         }
     }
 
@@ -235,7 +302,9 @@ mod imp {
         name: String,
     }
 
-    fn system_extra_meta(token: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    fn system_extra_meta(
+        token: &str,
+    ) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         let lower = token.to_ascii_lowercase();
         if lower.contains("sound") || lower.contains("audio") {
             Some((
@@ -329,310 +398,281 @@ mod imp {
         if pid <= 0 || !is_accessibility_trusted() {
             return None;
         }
-        unsafe {
-            let ax_app = AXUIElementCreateApplication(pid);
-            if ax_app.is_null() {
-                return None;
-            }
-            let attr_extras = cf_str("AXExtrasMenuBar");
-            let mut extras_ref: CFTypeRef = std::ptr::null();
-            let err = AXUIElementCopyAttributeValue(ax_app, attr_extras, &mut extras_ref);
-            CFRelease(attr_extras);
-            CFRelease(ax_app);
-            if err != K_AX_ERROR_SUCCESS || extras_ref.is_null() {
-                return None;
-            }
-
-            let attr_children = cf_str("AXChildren");
-            let mut children_ref: CFTypeRef = std::ptr::null();
-            let cerr = AXUIElementCopyAttributeValue(extras_ref, attr_children, &mut children_ref);
-            CFRelease(attr_children);
-            CFRelease(extras_ref);
-            if cerr != K_AX_ERROR_SUCCESS || children_ref.is_null() {
-                return None;
-            }
-
-            let count = CFArrayGetCount(children_ref);
-            let mut badge: Option<String> = None;
-            if count > 0 {
-                let first = CFArrayGetValueAtIndex(children_ref, 0);
-                if !first.is_null() {
-                    let attr_title = cf_str("AXTitle");
-                    let mut title_ref: CFTypeRef = std::ptr::null();
-                    if AXUIElementCopyAttributeValue(first, attr_title, &mut title_ref)
-                        == K_AX_ERROR_SUCCESS
-                        && !title_ref.is_null()
-                    {
-                        if let Some(s) = cf_string_to_rust(title_ref) {
-                            let trimmed = s.trim();
-                            if !trimmed.is_empty() && trimmed.chars().count() <= 6 {
-                                badge = Some(trimmed.to_string());
-                            }
-                        }
-                        CFRelease(title_ref);
-                    }
-                    CFRelease(attr_title);
-                }
-            }
-            CFRelease(children_ref);
-            badge
+        let ax_app = create_ax_app_with_timeout(pid);
+        if ax_app.is_null() {
+            return None;
+        }
+        let extras = ax_copy_attr(ax_app.as_ptr(), "AXExtrasMenuBar")?;
+        let children = ax_copy_attr(extras.as_ptr(), "AXChildren")?;
+        let count = unsafe { CFArrayGetCount(children.as_ptr()) };
+        if count <= 0 {
+            return None;
+        }
+        let first = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), 0) };
+        if first.is_null() {
+            return None;
+        }
+        let title_ref = ax_copy_attr(first, "AXTitle")?;
+        let s = unsafe { cf_string_to_rust(title_ref.as_ptr()) }?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= 6 {
+            Some(trimmed.to_string())
+        } else {
+            None
         }
     }
 
-    /// Reads hidden ControlCenter system extras (`Sound`, `FocusModes`, etc.) from AXExtrasMenuBar
-    /// as a fallback when no secondary monitor track provides their names.
     fn collect_hidden_cc_extras_from_ax(cc_pid: i32) -> Vec<(String, String)> {
         let mut out = Vec::new();
         if cc_pid <= 0 || !is_accessibility_trusted() {
             return out;
         }
-        unsafe {
-            let ax_app = AXUIElementCreateApplication(cc_pid);
-            if ax_app.is_null() {
-                return out;
-            }
-            let attr_extras = cf_str("AXExtrasMenuBar");
-            let mut extras_ref: CFTypeRef = std::ptr::null();
-            let err = AXUIElementCopyAttributeValue(ax_app, attr_extras, &mut extras_ref);
-            CFRelease(attr_extras);
-            CFRelease(ax_app);
-            if err != K_AX_ERROR_SUCCESS || extras_ref.is_null() {
-                return out;
-            }
-            let attr_children = cf_str("AXChildren");
-            let mut children_ref: CFTypeRef = std::ptr::null();
-            let cerr = AXUIElementCopyAttributeValue(extras_ref, attr_children, &mut children_ref);
-            CFRelease(attr_children);
-            CFRelease(extras_ref);
-            if cerr != K_AX_ERROR_SUCCESS || children_ref.is_null() {
-                return out;
-            }
+        let ax_app = create_ax_app_with_timeout(cc_pid);
+        if ax_app.is_null() {
+            return out;
+        }
+        let Some(extras) = ax_copy_attr(ax_app.as_ptr(), "AXExtrasMenuBar") else {
+            return out;
+        };
+        let Some(children) = ax_copy_attr(extras.as_ptr(), "AXChildren") else {
+            return out;
+        };
 
-            let count = CFArrayGetCount(children_ref);
-            for i in 0..count {
-                let child = CFArrayGetValueAtIndex(children_ref, i);
-                if child.is_null() {
-                    continue;
-                }
-                let attr_id = cf_str("AXIdentifier");
-                let mut id_ref: CFTypeRef = std::ptr::null();
-                let mut id_str = String::new();
-                if AXUIElementCopyAttributeValue(child, attr_id, &mut id_ref) == K_AX_ERROR_SUCCESS
-                    && !id_ref.is_null()
-                {
-                    id_str = cf_string_to_rust(id_ref).unwrap_or_default();
-                    CFRelease(id_ref);
-                }
-                CFRelease(attr_id);
-
-                if id_str.is_empty() {
-                    continue;
-                }
-                // Check AXPosition — hidden ones have negative x (< -100)
-                let attr_pos = cf_str("AXPosition");
-                let mut pos_ref: CFTypeRef = std::ptr::null();
-                let mut is_hidden_pos = false;
-                if AXUIElementCopyAttributeValue(child, attr_pos, &mut pos_ref) == K_AX_ERROR_SUCCESS
-                    && !pos_ref.is_null()
-                {
-                    let mut pt = CGPoint::new(0.0, 0.0);
-                    #[link(name = "ApplicationServices", kind = "framework")]
-                    unsafe extern "C" {
-                        fn AXValueGetValue(
-                            value: CFTypeRef,
-                            the_type: u32,
-                            value_ptr: *mut c_void,
-                        ) -> bool;
-                    }
-                    // kAXValueCGPointType = 1
-                    if AXValueGetValue(pos_ref, 1, &mut pt as *mut CGPoint as *mut c_void) {
-                        is_hidden_pos = pt.x < -100.0;
-                    }
-                    CFRelease(pos_ref);
-                }
-                CFRelease(attr_pos);
-
-                if is_hidden_pos {
-                    let attr_desc = cf_str("AXDescription");
-                    let mut desc_ref: CFTypeRef = std::ptr::null();
-                    let mut desc_str = String::new();
-                    if AXUIElementCopyAttributeValue(child, attr_desc, &mut desc_ref)
-                        == K_AX_ERROR_SUCCESS
-                        && !desc_ref.is_null()
-                    {
-                        desc_str = cf_string_to_rust(desc_ref).unwrap_or_default();
-                        CFRelease(desc_ref);
-                    }
-                    CFRelease(attr_desc);
-                    out.push((id_str, desc_str));
+        let count = unsafe { CFArrayGetCount(children.as_ptr()) };
+        for i in 0..count {
+            let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) };
+            if child.is_null() {
+                continue;
+            }
+            let id_str = ax_copy_attr(child, "AXIdentifier")
+                .and_then(|g| unsafe { cf_string_to_rust(g.as_ptr()) })
+                .unwrap_or_default();
+            if id_str.is_empty() {
+                continue;
+            }
+            let mut is_hidden_pos = false;
+            if let Some(pos_ref) = ax_copy_attr(child, "AXPosition") {
+                let mut pt = CGPoint::new(0.0, 0.0);
+                // kAXValueCGPointType = 1
+                if unsafe { AXValueGetValue(pos_ref.as_ptr(), 1, &mut pt as *mut CGPoint as *mut c_void) } {
+                    is_hidden_pos = pt.x < -100.0;
                 }
             }
-            CFRelease(children_ref);
+            if is_hidden_pos {
+                let desc_str = ax_copy_attr(child, "AXDescription")
+                    .and_then(|g| unsafe { cf_string_to_rust(g.as_ptr()) })
+                    .unwrap_or_default();
+                out.push((id_str, desc_str));
+            }
         }
         out
     }
 
     pub fn discover_hidden_items() -> Vec<HiddenBarItem> {
-        let mut raw_windows: Vec<RawStatusWin> = Vec::new();
-        let mut cc_pid: i32 = 0;
+        // Strict autoreleasepool drains all Cocoa objects (NSRunningApplication, NSURL, NSString)
+        // immediately on return — zero memory leak on background threads!
+        autoreleasepool(|_| {
+            let mut raw_windows: Vec<RawStatusWin> = Vec::new();
+            let mut cc_pid: i32 = 0;
 
-        unsafe {
-            let list = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ALL, 0);
-            if list.is_null() {
-                return Vec::new();
-            }
-            let count = CFArrayGetCount(list);
-            for i in 0..count {
-                let dict = CFArrayGetValueAtIndex(list, i);
-                if dict.is_null() {
-                    continue;
+            unsafe {
+                let list = CfGuard::new(CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_ALL, 0));
+                if list.is_null() {
+                    return Vec::new();
                 }
-                if dict_get_i64(dict, "kCGWindowLayer") != Some(25) {
-                    continue;
-                }
-                let Some(rect) = dict_get_rect(dict, "kCGWindowBounds") else {
-                    continue;
-                };
-                // Filter out giant popups/overlays on layer 25 (menu bar items are always <= 46px tall)
-                if rect.size.height <= 0.0 || rect.size.height > 46.0 || rect.size.width <= 0.0 {
-                    continue;
-                }
-                let owner_pid = dict_get_i64(dict, "kCGWindowOwnerPID").unwrap_or(0) as i32;
-                let owner_name = dict_get_string(dict, "kCGWindowOwnerName").unwrap_or_default();
-                let name = dict_get_string(dict, "kCGWindowName").unwrap_or_default();
+                let count = CFArrayGetCount(list.as_ptr());
+                for i in 0..count {
+                    let dict = CFArrayGetValueAtIndex(list.as_ptr(), i);
+                    if dict.is_null() {
+                        continue;
+                    }
+                    if dict_get_i64_key(dict, kCGWindowLayer) != Some(25) {
+                        continue;
+                    }
+                    let Some(rect) = dict_get_rect_key(dict, kCGWindowBounds) else {
+                        continue;
+                    };
+                    if rect.size.height <= 0.0 || rect.size.height > 46.0 || rect.size.width <= 0.0 {
+                        continue;
+                    }
+                    let owner_pid =
+                        dict_get_i64_key(dict, kCGWindowOwnerPID).unwrap_or(0) as i32;
+                    let owner_name =
+                        dict_get_string_key(dict, kCGWindowOwnerName).unwrap_or_default();
+                    let name = dict_get_string_key(dict, kCGWindowName).unwrap_or_default();
 
-                if owner_name == "Control Center" || owner_name == "控制中心" {
-                    cc_pid = owner_pid;
-                }
+                    if owner_name == "Control Center" || owner_name == "控制中心" {
+                        cc_pid = owner_pid;
+                    }
 
-                raw_windows.push(RawStatusWin {
-                    x: rect.origin.x,
-                    y: rect.origin.y.round() as i32,
-                    w: rect.size.width,
-                    owner_pid,
-                    name,
-                });
-            }
-            CFRelease(list);
-        }
-
-        // Group status windows by menu bar Y track (each monitor has its own Y coordinate)
-        let mut by_y: HashMap<i32, Vec<RawStatusWin>> = HashMap::new();
-        for w in raw_windows {
-            by_y.entry(w.y).or_default().push(w);
-        }
-        for vec in by_y.values_mut() {
-            vec.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-        }
-
-        // Find the primary track (prefer y == 0 which carries exact bundle IDs on macOS 26 Tahoe)
-        let is_divider = |w: &RawStatusWin| {
-            w.name == "dev.macpulse.menubar.divider"
-                || (w.name == "dev.macpulse.desktop" && w.w > 500.0)
-                || (w.w > 2000.0)
-        };
-
-        let mut primary_y: Option<i32> = None;
-        if let Some(track0) = by_y.get(&0)
-            && track0.iter().any(is_divider)
-        {
-            primary_y = Some(0);
-        }
-        if primary_y.is_none() {
-            for (&y, vec) in &by_y {
-                if vec.iter().any(is_divider) {
-                    primary_y = Some(y);
-                    break;
+                    raw_windows.push(RawStatusWin {
+                        x: rect.origin.x,
+                        y: rect.origin.y.round() as i32,
+                        w: rect.size.width,
+                        owner_pid,
+                        name,
+                    });
                 }
             }
-        }
 
-        let Some(py) = primary_y else {
-            return Vec::new();
-        };
-
-        let primary_track = by_y.get(&py).cloned().unwrap_or_default();
-        let Some(div) = primary_track.iter().find(|w| is_divider(w)) else {
-            return Vec::new();
-        };
-        let div_x = div.x;
-
-        // Collect all items strictly to the LEFT of our divider curtain
-        let hidden_primary: Vec<RawStatusWin> = primary_track
-            .iter()
-            .filter(|w| !is_divider(w) && (w.x + w.w) <= (div_x + 3.0))
-            .cloned()
-            .collect();
-
-        // Also check any secondary track (same relative index left of divider) for system names like Sound / FocusModes
-        let secondary_hidden: Vec<RawStatusWin> = by_y
-            .iter()
-            .filter(|&(&y, _)| y != py)
-            .find_map(|(_, vec)| {
-                let sdiv = vec.iter().find(|w| is_divider(w))?;
-                let sx = sdiv.x;
-                let items: Vec<RawStatusWin> = vec
-                    .iter()
-                    .filter(|w| !is_divider(w) && (w.x + w.w) <= (sx + 3.0))
-                    .cloned()
-                    .collect();
-                Some(items)
-            })
-            .unwrap_or_default();
-
-        // Build lookup of running apps by bundle_id AND by pid
-        let workspace = NSWorkspace::sharedWorkspace();
-        let running = workspace.runningApplications();
-        let mut app_by_bundle: HashMap<String, (i32, Option<String>, String)> = HashMap::new();
-        let mut app_by_pid: HashMap<i32, (String, Option<String>, String)> = HashMap::new();
-        for app in running.iter() {
-            let pid = app.processIdentifier();
-            let bid = app
-                .bundleIdentifier()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let path = app
-                .bundleURL()
-                .and_then(|u| u.path())
-                .map(|p| p.to_string());
-            let loc_name = app
-                .localizedName()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| bid.clone());
-            if !bid.is_empty() {
-                app_by_bundle
-                    .entry(bid.clone())
-                    .or_insert((pid, path.clone(), loc_name.clone()));
-                app_by_pid.insert(pid, (bid, path, loc_name));
+            let mut by_y: HashMap<i32, Vec<RawStatusWin>> = HashMap::new();
+            for w in raw_windows {
+                by_y.entry(w.y).or_default().push(w);
             }
-        }
-
-        // Prepare AX ControlCenter hidden extras queue as fallback for unnamed system slots
-        let mut ax_cc_extras = collect_hidden_cc_extras_from_ax(cc_pid);
-
-        let mut results: Vec<HiddenBarItem> = Vec::new();
-        for (idx, win) in hidden_primary.iter().enumerate() {
-            // Skip MacPulse itself if ever left of divider
-            if win.name == "dev.macpulse.desktop" {
-                continue;
+            for vec in by_y.values_mut() {
+                vec.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
             }
 
-            // Case 1: macOS 26 Tahoe primary track puts exact bundle ID in `win.name` (e.g. `com.tencent.xinWeChat`)
-            let candidate_bundle: Option<String> = if win.name.contains('.')
-                && !win.name.starts_with("Item-")
-                && !win.name.starts_with("BentoBox")
-            {
-                Some(win.name.clone())
-            } else if win.owner_pid != cc_pid && win.owner_pid > 0 {
-                // macOS 14/15: owner_pid is the actual app!
-                app_by_pid.get(&win.owner_pid).map(|(b, _, _)| b.clone())
-            } else {
-                None
+            let is_divider = |w: &RawStatusWin| {
+                w.name == "dev.macpulse.menubar.divider"
+                    || (w.name == "dev.macpulse.desktop" && w.w > 500.0)
+                    || (w.w > 2000.0)
             };
 
-            if let Some(bid) = candidate_bundle {
-                // Check if it's an Apple system agent (e.g. TextInputMenuAgent)
-                if let Some((ax_id, title, sym, url)) = system_extra_meta(&bid) {
+            let bundle_id_score = |vec: &[RawStatusWin]| -> usize {
+                vec.iter()
+                    .filter(|w| {
+                        w.name.contains('.')
+                            && !w.name.starts_with("Item-")
+                            && !w.name.starts_with("BentoBox")
+                            && w.name != "dev.macpulse.menubar.divider"
+                            && w.name != "dev.macpulse.menubar.toggle"
+                    })
+                    .count()
+            };
+
+            let primary_y: Option<i32> = by_y
+                .iter()
+                .filter(|(_, vec)| vec.iter().any(is_divider))
+                .max_by_key(|(y, vec)| (bundle_id_score(vec), if **y == 0 { 1 } else { 0 }))
+                .map(|(y, _)| *y);
+
+            let Some(py) = primary_y else {
+                return Vec::new();
+            };
+
+            let primary_track = by_y.get(&py).cloned().unwrap_or_default();
+            let Some(div) = primary_track.iter().find(|w| is_divider(w)) else {
+                return Vec::new();
+            };
+            let div_x = div.x;
+
+            let hidden_primary: Vec<RawStatusWin> = primary_track
+                .iter()
+                .filter(|w| !is_divider(w) && (w.x + w.w) <= (div_x + 3.0))
+                .cloned()
+                .collect();
+
+            let secondary_hidden: Vec<RawStatusWin> = by_y
+                .iter()
+                .filter(|&(&y, _)| y != py)
+                .find_map(|(_, vec)| {
+                    let sdiv = vec.iter().find(|w| is_divider(w))?;
+                    let sx = sdiv.x;
+                    let items: Vec<RawStatusWin> = vec
+                        .iter()
+                        .filter(|w| !is_divider(w) && (w.x + w.w) <= (sx + 3.0))
+                        .cloned()
+                        .collect();
+                    Some(items)
+                })
+                .unwrap_or_default();
+
+            let workspace = NSWorkspace::sharedWorkspace();
+            let running = workspace.runningApplications();
+            let mut app_by_bundle: HashMap<String, (i32, Option<String>, String)> = HashMap::new();
+            let mut app_by_pid: HashMap<i32, (String, Option<String>, String)> = HashMap::new();
+            for app in running.iter() {
+                let pid = app.processIdentifier();
+                let bid = app
+                    .bundleIdentifier()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let path = app
+                    .bundleURL()
+                    .and_then(|u| u.path())
+                    .map(|p| p.to_string());
+                let loc_name = app
+                    .localizedName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| bid.clone());
+                if !bid.is_empty() {
+                    app_by_bundle
+                        .entry(bid.clone())
+                        .or_insert((pid, path.clone(), loc_name.clone()));
+                    app_by_pid.insert(pid, (bid, path, loc_name));
+                }
+            }
+
+            let mut ax_cc_extras = collect_hidden_cc_extras_from_ax(cc_pid);
+
+            let mut results: Vec<HiddenBarItem> = Vec::new();
+            for (idx, win) in hidden_primary.iter().enumerate() {
+                if win.name == "dev.macpulse.desktop"
+                    || win.name == "dev.macpulse.menubar.toggle"
+                {
+                    continue;
+                }
+
+                let candidate_bundle: Option<String> = if win.name.contains('.')
+                    && !win.name.starts_with("Item-")
+                    && !win.name.starts_with("BentoBox")
+                {
+                    Some(win.name.clone())
+                } else if win.owner_pid != cc_pid && win.owner_pid > 0 {
+                    app_by_pid.get(&win.owner_pid).map(|(b, _, _)| b.clone())
+                } else {
+                    None
+                };
+
+                if let Some(bid) = candidate_bundle {
+                    if let Some((ax_id, title, sym, url)) = system_extra_meta(&bid) {
+                        results.push(HiddenBarItem {
+                            title: title.to_string(),
+                            badge: None,
+                            kind: HiddenItemKind::SystemExtra {
+                                ax_id: ax_id.to_string(),
+                                symbol_name: sym.to_string(),
+                                settings_url: url,
+                            },
+                        });
+                        continue;
+                    }
+
+                    let (pid, mut app_path, fallback_name) = app_by_bundle
+                        .get(&bid)
+                        .cloned()
+                        .unwrap_or((0, None, bid.clone()));
+
+                    if app_path.is_none()
+                        && let Some(url) = workspace
+                            .URLForApplicationWithBundleIdentifier(&NSString::from_str(&bid))
+                    {
+                        app_path = url.path().map(|p| p.to_string());
+                    }
+
+                    let title = friendly_app_name(&bid, app_path.as_deref(), &fallback_name);
+                    let badge = read_ax_extras_badge(pid);
+                    results.push(HiddenBarItem {
+                        title,
+                        badge,
+                        kind: HiddenItemKind::App {
+                            bundle_id: bid,
+                            pid,
+                            app_path,
+                        },
+                    });
+                    continue;
+                }
+
+                let sec_name = secondary_hidden
+                    .get(idx)
+                    .filter(|sw| (sw.w - win.w).abs() <= 2.0)
+                    .map(|sw| sw.name.as_str())
+                    .unwrap_or(win.name.as_str());
+
+                if let Some((ax_id, title, sym, url)) = system_extra_meta(sec_name) {
+                    ax_cc_extras.retain(|(id, _)| id != ax_id);
                     results.push(HiddenBarItem {
                         title: title.to_string(),
                         badge: None,
@@ -642,90 +682,43 @@ mod imp {
                             settings_url: url,
                         },
                     });
-                    continue;
-                }
-
-                let (pid, mut app_path, fallback_name) = app_by_bundle
-                    .get(&bid)
-                    .cloned()
-                    .unwrap_or((0, None, bid.clone()));
-
-                if app_path.is_none() {
-                    if let Some(url) =
-                        workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(&bid))
-                    {
-                        app_path = url.path().map(|p| p.to_string());
+                } else if !ax_cc_extras.is_empty() {
+                    let (ax_id, desc) = ax_cc_extras.remove(0);
+                    if let Some((mapped_id, title, sym, url)) = system_extra_meta(&ax_id) {
+                        results.push(HiddenBarItem {
+                            title: if desc.is_empty() {
+                                title.to_string()
+                            } else {
+                                desc
+                            },
+                            badge: None,
+                            kind: HiddenItemKind::SystemExtra {
+                                ax_id: mapped_id.to_string(),
+                                symbol_name: sym.to_string(),
+                                settings_url: url,
+                            },
+                        });
+                    } else {
+                        results.push(HiddenBarItem {
+                            title: if desc.is_empty() {
+                                "系统图标".to_string()
+                            } else {
+                                desc
+                            },
+                            badge: None,
+                            kind: HiddenItemKind::SystemExtra {
+                                ax_id,
+                                symbol_name: "switch.2".to_string(),
+                                settings_url:
+                                    "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension",
+                            },
+                        });
                     }
                 }
-
-                let title = friendly_app_name(&bid, app_path.as_deref(), &fallback_name);
-                let badge = read_ax_extras_badge(pid);
-                results.push(HiddenBarItem {
-                    title,
-                    badge,
-                    kind: HiddenItemKind::App {
-                        bundle_id: bid,
-                        pid,
-                        app_path,
-                    },
-                });
-                continue;
             }
 
-            // Case 2: Unnamed ControlCenter extra on Track A (`name == ""`) -> correlate with Track B or AX
-            let sec_name = secondary_hidden
-                .get(idx)
-                .filter(|sw| (sw.w - win.w).abs() <= 2.0)
-                .map(|sw| sw.name.as_str())
-                .unwrap_or(win.name.as_str());
-
-            if let Some((ax_id, title, sym, url)) = system_extra_meta(sec_name) {
-                ax_cc_extras.retain(|(id, _)| id != ax_id);
-                results.push(HiddenBarItem {
-                    title: title.to_string(),
-                    badge: None,
-                    kind: HiddenItemKind::SystemExtra {
-                        ax_id: ax_id.to_string(),
-                        symbol_name: sym.to_string(),
-                        settings_url: url,
-                    },
-                });
-            } else if !ax_cc_extras.is_empty() {
-                let (ax_id, desc) = ax_cc_extras.remove(0);
-                if let Some((mapped_id, title, sym, url)) = system_extra_meta(&ax_id) {
-                    results.push(HiddenBarItem {
-                        title: if desc.is_empty() {
-                            title.to_string()
-                        } else {
-                            desc
-                        },
-                        badge: None,
-                        kind: HiddenItemKind::SystemExtra {
-                            ax_id: mapped_id.to_string(),
-                            symbol_name: sym.to_string(),
-                            settings_url: url,
-                        },
-                    });
-                } else {
-                    results.push(HiddenBarItem {
-                        title: if desc.is_empty() {
-                            "系统图标".to_string()
-                        } else {
-                            desc
-                        },
-                        badge: None,
-                        kind: HiddenItemKind::SystemExtra {
-                            ax_id,
-                            symbol_name: "switch.2".to_string(),
-                            settings_url:
-                                "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension",
-                        },
-                    });
-                }
-            }
-        }
-
-        results
+            results
+        })
     }
 
     // -------------------------------------------------------------------------
@@ -735,118 +728,88 @@ mod imp {
         if pid <= 0 || !is_accessibility_trusted() {
             return false;
         }
-        unsafe {
-            let ax_app = AXUIElementCreateApplication(pid);
-            if ax_app.is_null() {
-                return false;
-            }
-            let attr_extras = cf_str("AXExtrasMenuBar");
-            let mut extras_ref: CFTypeRef = std::ptr::null();
-            let err = AXUIElementCopyAttributeValue(ax_app, attr_extras, &mut extras_ref);
-            CFRelease(attr_extras);
-            CFRelease(ax_app);
-            if err != K_AX_ERROR_SUCCESS || extras_ref.is_null() {
-                return false;
-            }
-            let attr_children = cf_str("AXChildren");
-            let mut children_ref: CFTypeRef = std::ptr::null();
-            let cerr = AXUIElementCopyAttributeValue(extras_ref, attr_children, &mut children_ref);
-            CFRelease(attr_children);
-            CFRelease(extras_ref);
-            if cerr != K_AX_ERROR_SUCCESS || children_ref.is_null() {
-                return false;
-            }
-            let mut ok = false;
-            if CFArrayGetCount(children_ref) > 0 {
-                let first = CFArrayGetValueAtIndex(children_ref, 0);
-                if !first.is_null() {
-                    let act = cf_str("AXPress");
-                    ok = AXUIElementPerformAction(first, act) == K_AX_ERROR_SUCCESS;
-                    CFRelease(act);
-                }
-            }
-            CFRelease(children_ref);
-            ok
+        let ax_app = create_ax_app_with_timeout(pid);
+        if ax_app.is_null() {
+            return false;
         }
+        let Some(extras) = ax_copy_attr(ax_app.as_ptr(), "AXExtrasMenuBar") else {
+            return false;
+        };
+        let Some(children) = ax_copy_attr(extras.as_ptr(), "AXChildren") else {
+            return false;
+        };
+        let count = unsafe { CFArrayGetCount(children.as_ptr()) };
+        if count <= 0 {
+            return false;
+        }
+        let first = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), 0) };
+        if first.is_null() {
+            return false;
+        }
+        let act = cf_str("AXPress");
+        unsafe { AXUIElementPerformAction(first, act.as_ptr()) == K_AX_ERROR_SUCCESS }
     }
 
     fn ax_press_control_center_extra(ax_id: &str) -> bool {
         if !is_accessibility_trusted() {
             return false;
         }
-        let workspace = NSWorkspace::sharedWorkspace();
-        let cc_pid = workspace
-            .runningApplications()
-            .iter()
-            .find(|a| {
-                a.bundleIdentifier()
-                    .map(|b| b.to_string() == "com.apple.controlcenter")
-                    .unwrap_or(false)
-            })
-            .map(|a| a.processIdentifier())
-            .unwrap_or(0);
-        if cc_pid <= 0 {
-            return false;
-        }
-        unsafe {
-            let ax_app = AXUIElementCreateApplication(cc_pid);
+        autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let cc_pid = workspace
+                .runningApplications()
+                .iter()
+                .find(|a| {
+                    a.bundleIdentifier()
+                        .map(|b| b.to_string() == "com.apple.controlcenter")
+                        .unwrap_or(false)
+                })
+                .map(|a| a.processIdentifier())
+                .unwrap_or(0);
+            if cc_pid <= 0 {
+                return false;
+            }
+            let ax_app = create_ax_app_with_timeout(cc_pid);
             if ax_app.is_null() {
                 return false;
             }
-            let attr_extras = cf_str("AXExtrasMenuBar");
-            let mut extras_ref: CFTypeRef = std::ptr::null();
-            let err = AXUIElementCopyAttributeValue(ax_app, attr_extras, &mut extras_ref);
-            CFRelease(attr_extras);
-            CFRelease(ax_app);
-            if err != K_AX_ERROR_SUCCESS || extras_ref.is_null() {
+            let Some(extras) = ax_copy_attr(ax_app.as_ptr(), "AXExtrasMenuBar") else {
                 return false;
-            }
-            let attr_children = cf_str("AXChildren");
-            let mut children_ref: CFTypeRef = std::ptr::null();
-            let cerr = AXUIElementCopyAttributeValue(extras_ref, attr_children, &mut children_ref);
-            CFRelease(attr_children);
-            CFRelease(extras_ref);
-            if cerr != K_AX_ERROR_SUCCESS || children_ref.is_null() {
+            };
+            let Some(children) = ax_copy_attr(extras.as_ptr(), "AXChildren") else {
                 return false;
-            }
+            };
 
-            let mut ok = false;
-            let count = CFArrayGetCount(children_ref);
+            let count = unsafe { CFArrayGetCount(children.as_ptr()) };
             for i in 0..count {
-                let child = CFArrayGetValueAtIndex(children_ref, i);
+                let child = unsafe { CFArrayGetValueAtIndex(children.as_ptr(), i) };
                 if child.is_null() {
                     continue;
                 }
-                let attr_id = cf_str("AXIdentifier");
-                let mut id_ref: CFTypeRef = std::ptr::null();
-                let mut matched = false;
-                if AXUIElementCopyAttributeValue(child, attr_id, &mut id_ref) == K_AX_ERROR_SUCCESS
-                    && !id_ref.is_null()
-                {
-                    if let Some(s) = cf_string_to_rust(id_ref) {
-                        matched = s == ax_id;
-                    }
-                    CFRelease(id_ref);
-                }
-                CFRelease(attr_id);
-
+                let matched = ax_copy_attr(child, "AXIdentifier")
+                    .and_then(|g| unsafe { cf_string_to_rust(g.as_ptr()) })
+                    .map(|s| s == ax_id)
+                    .unwrap_or(false);
                 if matched {
                     let act = cf_str("AXPress");
-                    ok = AXUIElementPerformAction(child, act) == K_AX_ERROR_SUCCESS;
-                    CFRelease(act);
-                    break;
+                    return unsafe {
+                        AXUIElementPerformAction(child, act.as_ptr()) == K_AX_ERROR_SUCCESS
+                    };
                 }
             }
-            CFRelease(children_ref);
-            ok
-        }
+            false
+        })
     }
 
     fn trigger_item(app: &AppHandle, item: HiddenBarItem) {
         let app_clone = app.clone();
         if is_accessibility_trusted() {
-            // Briefly un-hide the divider so the target app's native popover anchors on-screen,
-            // then press its AXExtrasMenuBar item and let auto-collapse tidy up afterwards!
+            // Bump auto_collapse_gen so an older recollapse thread can never race with a newer action
+            let epoch = app_clone
+                .state::<EngineState>()
+                .auto_collapse_gen
+                .fetch_add(1, Ordering::SeqCst)
+                + 1;
             menubar_hide::apply_organizer_state(&app_clone, true, false);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(65));
@@ -854,7 +817,7 @@ mod imp {
                     HiddenItemKind::App { pid, bundle_id, .. } => {
                         let ok = ax_press_app_status_item(*pid);
                         if !ok {
-                            let _ = Command::new("/usr/bin/open").args(["-b", bundle_id]).spawn();
+                            spawn_open_reaped(vec!["-b".to_string(), bundle_id.clone()]);
                         }
                         ok
                     }
@@ -865,24 +828,28 @@ mod imp {
                     } => {
                         let ok = ax_press_control_center_extra(ax_id);
                         if !ok {
-                            let _ = Command::new("/usr/bin/open").arg(settings_url).spawn();
+                            spawn_open_reaped(vec![settings_url.to_string()]);
                         }
                         ok
                     }
                 };
-                // Re-collapse the divider cleanly after user finishes with the popup
                 let wait_secs = if pressed { 8 } else { 2 };
                 std::thread::sleep(Duration::from_secs(wait_secs));
-                crate::recollapse_if_still_enabled(&app_clone);
+                let cur_epoch = app_clone
+                    .state::<EngineState>()
+                    .auto_collapse_gen
+                    .load(Ordering::SeqCst);
+                if cur_epoch == epoch {
+                    crate::recollapse_if_still_enabled(&app_clone);
+                }
             });
         } else {
-            // Fallback without Accessibility: still immediately useful!
             match item.kind {
                 HiddenItemKind::App { bundle_id, .. } => {
-                    let _ = Command::new("/usr/bin/open").args(["-b", &bundle_id]).spawn();
+                    spawn_open_reaped(vec!["-b".to_string(), bundle_id]);
                 }
                 HiddenItemKind::SystemExtra { settings_url, .. } => {
-                    let _ = Command::new("/usr/bin/open").arg(settings_url).spawn();
+                    spawn_open_reaped(vec![settings_url.to_string()]);
                 }
             }
         }
@@ -897,6 +864,8 @@ mod imp {
     }
 
     static ACTION_CTX: OnceLock<Mutex<SharedActionContext>> = OnceLock::new();
+    static CACHED_ITEMS: OnceLock<Mutex<Vec<HiddenBarItem>>> = OnceLock::new();
+    static CACHE_REFRESHING: AtomicBool = AtomicBool::new(false);
 
     fn action_ctx() -> &'static Mutex<SharedActionContext> {
         ACTION_CTX.get_or_init(|| {
@@ -907,11 +876,49 @@ mod imp {
         })
     }
 
+    fn cached_items() -> &'static Mutex<Vec<HiddenBarItem>> {
+        CACHED_ITEMS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn cached_hidden_count() -> usize {
+        cached_items().lock().map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Deduplicated off-main-thread refresh of hidden status bar items & AX unread badges.
+    pub fn refresh_cache_background_dedup() {
+        if CACHE_REFRESHING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(|| {
+            let fresh = discover_hidden_items();
+            if let Ok(mut slot) = cached_items().lock() {
+                *slot = fresh;
+            }
+            CACHE_REFRESHING.store(false, Ordering::Release);
+        });
+    }
+
+    fn take_fast_items() -> Vec<HiddenBarItem> {
+        if let Ok(slot) = cached_items().lock()
+            && !slot.is_empty()
+        {
+            return slot.clone();
+        }
+        let fresh = discover_hidden_items();
+        if let Ok(mut slot) = cached_items().lock() {
+            *slot = fresh.clone();
+        }
+        fresh
+    }
+
     struct PanelState {
         panel: Option<Retained<NSPanel>>,
         controller: Option<Retained<MacPulseIceBarController>>,
         global_monitor: Option<Retained<AnyObject>>,
-        last_global_dismiss: Option<Instant>,
+        local_monitor: Option<Retained<AnyObject>>,
     }
 
     thread_local! {
@@ -920,7 +927,7 @@ mod imp {
                 panel: None,
                 controller: None,
                 global_monitor: None,
-                last_global_dismiss: None,
+                local_monitor: None,
             })
         };
     }
@@ -935,7 +942,7 @@ mod imp {
             #[unsafe(method(handleClick:))]
             fn handle_click(&self, sender: &NSButton) {
                 let tag = sender.tag();
-                hide_panel_on_main_thread();
+                hide_panel_internal();
 
                 let (app_opt, item_opt) = {
                     let guard = action_ctx().lock().ok();
@@ -1004,286 +1011,316 @@ mod imp {
         }
     }
 
-    fn hide_panel_internal(from_global_click: bool) {
-        PANEL_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            let was_open = st.panel.is_some();
-            if let Some(monitor) = st.global_monitor.take() {
-                unsafe {
-                    NSEvent::removeMonitor(&monitor);
-                }
-            }
-            if let Some(panel) = st.panel.take() {
-                panel.orderOut(None);
-            }
-            if from_global_click && was_open {
-                st.last_global_dismiss = Some(Instant::now());
-            }
+    fn remove_monitors_if_any(
+        global_opt: Option<Retained<AnyObject>>,
+        local_opt: Option<Retained<AnyObject>>,
+    ) {
+        if let Some(m) = global_opt {
+            unsafe { NSEvent::removeMonitor(&m) };
+        }
+        if let Some(m) = local_opt {
+            unsafe { NSEvent::removeMonitor(&m) };
+        }
+    }
+
+    fn hide_panel_internal() {
+        let (global_opt, local_opt, panel_opt) = PANEL_STATE.with(|cell| {
+            let Ok(mut st) = cell.try_borrow_mut() else {
+                return (None, None, None);
+            };
+            st.controller = None;
+            (
+                st.global_monitor.take(),
+                st.local_monitor.take(),
+                st.panel.take(),
+            )
         });
+        remove_monitors_if_any(global_opt, local_opt);
+        if let Some(panel) = panel_opt {
+            panel.orderOut(None);
+        }
     }
 
     pub fn hide_panel_on_main_thread() {
-        hide_panel_internal(false);
+        hide_panel_internal();
     }
 
-    pub fn is_panel_visible_on_main_thread() -> bool {
-        PANEL_STATE.with(|cell| {
+    pub fn toggle_panel_on_main_thread(app: &AppHandle) {
+        let visible = PANEL_STATE.with(|cell| {
             cell.borrow()
                 .panel
                 .as_ref()
                 .map(|p| p.isVisible())
                 .unwrap_or(false)
-        })
-    }
-
-    pub fn toggle_panel_on_main_thread(app: &AppHandle) {
-        if is_panel_visible_on_main_thread() {
-            hide_panel_internal(false);
-            return;
-        }
-        // Prevent LeftMouseDown (outside-click dismiss) + LeftMouseUp (tray click) double-bounce!
-        let just_dismissed = PANEL_STATE.with(|cell| {
-            cell.borrow()
-                .last_global_dismiss
-                .map(|t| t.elapsed() < Duration::from_millis(240))
-                .unwrap_or(false)
         });
-        if just_dismissed {
-            return;
+        if visible {
+            hide_panel_internal();
+        } else {
+            show_panel_on_main_thread(app);
         }
-        show_panel_on_main_thread(app);
     }
 
     pub fn show_panel_on_main_thread(app: &AppHandle) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
+        autoreleasepool(|_| {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
 
-        hide_panel_on_main_thread();
+            hide_panel_internal();
 
-        let items = discover_hidden_items();
-        let ax_trusted = is_accessibility_trusted();
+            let items = take_fast_items();
+            refresh_cache_background_dedup();
+            let ax_trusted = is_accessibility_trusted();
 
-        if let Ok(mut ctx) = action_ctx().lock() {
-            ctx.app = Some(app.clone());
-            ctx.items = items.clone();
-        }
+            if let Ok(mut ctx) = action_ctx().lock() {
+                ctx.app = Some(app.clone());
+                ctx.items = items.clone();
+            }
 
-        // Geometry calculations (Pure Ice Bar pill layout, wraps cleanly if > 12 items)
-        let pad_x: f64 = 10.0;
-        let pad_y: f64 = 8.0;
-        let btn_size: f64 = 34.0;
-        let gap: f64 = 4.0;
-        let max_per_row: usize = 12;
+            let pad_x: f64 = 10.0;
+            let pad_y: f64 = 8.0;
+            let btn_size: f64 = 34.0;
+            let gap: f64 = 4.0;
+            let max_per_row: usize = 12;
 
-        let item_count = items.len();
-        let rows = if item_count == 0 {
-            1
-        } else {
-            item_count.div_ceil(max_per_row)
-        };
-        let cols_first_row = if item_count == 0 {
-            0
-        } else {
-            item_count.min(max_per_row)
-        };
+            let item_count = items.len();
+            let rows = if item_count == 0 {
+                1
+            } else {
+                item_count.div_ceil(max_per_row)
+            };
+            let cols_first_row = if item_count == 0 {
+                0
+            } else {
+                item_count.min(max_per_row)
+            };
 
-        let items_row_w = if item_count == 0 {
-            210.0 // Empty hint label width
-        } else {
-            cols_first_row as f64 * btn_size + (cols_first_row.saturating_sub(1)) as f64 * gap
-        };
+            let items_row_w = if item_count == 0 {
+                210.0
+            } else {
+                cols_first_row as f64 * btn_size + (cols_first_row.saturating_sub(1)) as f64 * gap
+            };
 
-        let footer_h = if ax_trusted { 0.0 } else { 24.0 };
-        let min_w = if ax_trusted { 64.0 } else { 320.0 };
-        let panel_w = (pad_x * 2.0 + items_row_w).max(min_w);
-        let panel_h =
-            pad_y * 2.0 + rows as f64 * btn_size + (rows.saturating_sub(1)) as f64 * gap + footer_h;
+            let footer_h = if ax_trusted { 0.0 } else { 24.0 };
+            let min_w = if ax_trusted { 64.0 } else { 320.0 };
+            let panel_w = (pad_x * 2.0 + items_row_w).max(min_w);
+            let panel_h = pad_y * 2.0
+                + rows as f64 * btn_size
+                + (rows.saturating_sub(1)) as f64 * gap
+                + footer_h;
 
-        // Anchor directly below the clicked bunny using NSEvent::mouseLocation (multi-monitor exact!)
-        let mouse = NSEvent::mouseLocation();
-        let screens = NSScreen::screens(mtm);
-        let active_screen = screens
-            .iter()
-            .find(|s| {
-                let f = s.frame();
-                mouse.x >= f.origin.x
-                    && mouse.x <= f.origin.x + f.size.width
-                    && mouse.y >= f.origin.y
-                    && mouse.y <= f.origin.y + f.size.height
-            })
-            .or_else(|| NSScreen::mainScreen(mtm));
+            let mouse = NSEvent::mouseLocation();
+            let screens = NSScreen::screens(mtm);
+            let active_screen = screens
+                .iter()
+                .find(|s| {
+                    let f = s.frame();
+                    mouse.x >= f.origin.x
+                        && mouse.x <= f.origin.x + f.size.width
+                        && mouse.y >= f.origin.y
+                        && mouse.y <= f.origin.y + f.size.height
+                })
+                .or_else(|| NSScreen::mainScreen(mtm));
 
-        let (panel_x, panel_y) = if let Some(screen) = active_screen {
-            let sf = screen.frame();
-            let vf = screen.visibleFrame();
-            let menu_bottom = (vf.origin.y + vf.size.height).min(sf.origin.y + sf.size.height - 24.0);
-            let min_x = sf.origin.x + 12.0;
-            let max_x = (sf.origin.x + sf.size.width - panel_w - 12.0).max(min_x);
-            let x = (mouse.x - panel_w / 2.0).clamp(min_x, max_x);
-            let y = menu_bottom - panel_h - 6.0;
-            (x, y)
-        } else {
-            (mouse.x - panel_w / 2.0, mouse.y - panel_h - 14.0)
-        };
+            let (panel_x, panel_y) = if let Some(screen) = active_screen {
+                let sf = screen.frame();
+                let vf = screen.visibleFrame();
+                let menu_bottom =
+                    (vf.origin.y + vf.size.height).min(sf.origin.y + sf.size.height - 24.0);
+                let min_x = sf.origin.x + 12.0;
+                let max_x = (sf.origin.x + sf.size.width - panel_w - 12.0).max(min_x);
+                let x = (mouse.x - panel_w / 2.0).clamp(min_x, max_x);
+                let y = menu_bottom - panel_h - 6.0;
+                (x, y)
+            } else {
+                (mouse.x - panel_w / 2.0, mouse.y - panel_h - 14.0)
+            };
 
-        let frame = CGRect::new(CGPoint::new(panel_x, panel_y), CGSize::new(panel_w, panel_h));
-        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            mtm.alloc::<NSPanel>(),
-            frame,
-            style,
-            NSBackingStoreType::Buffered,
-            false,
-        );
-        panel.setLevel(101); // NSPopUpMenuWindowLevel
-        panel.setFloatingPanel(true);
-        panel.setHidesOnDeactivate(false);
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Transient
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-
-        let effect = NSVisualEffectView::initWithFrame(
-            mtm.alloc::<NSVisualEffectView>(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(panel_w, panel_h)),
-        );
-        effect.setMaterial(NSVisualEffectMaterial::Popover);
-        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-        effect.setState(NSVisualEffectState::Active);
-        effect.setWantsLayer(true);
-        if let Some(layer) = effect.layer() {
-            layer.setCornerRadius(14.0);
-            layer.setMasksToBounds(true);
-            layer.setBorderWidth(0.75);
-            let border_color = NSColor::separatorColor().colorWithAlphaComponent(0.35);
-            layer.setBorderColor(Some(&border_color.CGColor()));
-        }
-
-        let controller = MacPulseIceBarController::new(mtm);
-
-        // Render hidden icon buttons (or empty state message)
-        if items.is_empty() {
-            let label = NSTextField::labelWithString(
-                &NSString::from_str("暂无隐藏图标 · ⌘+拖动图标到左侧收纳"),
-                mtm,
+            let frame = CGRect::new(CGPoint::new(panel_x, panel_y), CGSize::new(panel_w, panel_h));
+            let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+            let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc::<NSPanel>(),
+                frame,
+                style,
+                NSBackingStoreType::Buffered,
+                false,
             );
-            label.setFrame(CGRect::new(
-                CGPoint::new(pad_x + 4.0, footer_h + pad_y + 8.0),
-                CGSize::new(items_row_w, 18.0),
-            ));
-            label.setFont(Some(&NSFont::systemFontOfSize(11.5)));
-            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            effect.addSubview(&label);
-        } else {
-            for (idx, item) in items.iter().enumerate() {
-                let row = idx / max_per_row;
-                let col = idx % max_per_row;
-                let bx = pad_x + col as f64 * (btn_size + gap);
-                // Top row first (AppKit Y grows upward)
-                let by = footer_h + pad_y + (rows - 1 - row) as f64 * (btn_size + gap);
+            // Critical for objc2 Retained<NSPanel> safety (prevents AppKit double-release!)
+            unsafe { panel.setReleasedWhenClosed(false) };
+            panel.setLevel(101); // NSPopUpMenuWindowLevel
+            panel.setFloatingPanel(true);
+            panel.setHidesOnDeactivate(false);
+            panel.setOpaque(false);
+            panel.setBackgroundColor(Some(&NSColor::clearColor()));
+            panel.setHasShadow(true);
+            panel.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::Transient
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
 
-                let btn = NSButton::initWithFrame(
-                    mtm.alloc::<NSButton>(),
-                    CGRect::new(CGPoint::new(bx, by), CGSize::new(btn_size, btn_size)),
+            let effect = NSVisualEffectView::initWithFrame(
+                mtm.alloc::<NSVisualEffectView>(),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(panel_w, panel_h)),
+            );
+            effect.setMaterial(NSVisualEffectMaterial::Popover);
+            effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            effect.setState(NSVisualEffectState::Active);
+            effect.setWantsLayer(true);
+            if let Some(layer) = effect.layer() {
+                layer.setCornerRadius(14.0);
+                layer.setMasksToBounds(true);
+                layer.setBorderWidth(0.75);
+                let border_color = NSColor::separatorColor().colorWithAlphaComponent(0.35);
+                layer.setBorderColor(Some(&border_color.CGColor()));
+            }
+
+            let controller = MacPulseIceBarController::new(mtm);
+
+            if items.is_empty() {
+                let label = NSTextField::labelWithString(
+                    &NSString::from_str("暂无隐藏图标 · ⌘+拖动图标到左侧收纳"),
+                    mtm,
                 );
-                btn.setTitle(&NSString::from_str(""));
-                btn.setBezelStyle(NSBezelStyle::AccessoryBarAction);
-                btn.setBordered(true);
-                btn.setButtonType(NSButtonType::MomentaryPushIn);
-                btn.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-                btn.setShowsBorderOnlyWhileMouseInside(true);
-                btn.setTag(idx as isize);
-                unsafe {
-                    btn.setTarget(Some(&controller));
-                    btn.setAction(Some(sel!(handleClick:)));
-                }
-                if let Some(img) = resolve_icon_for_item(item) {
-                    btn.setImage(Some(&img));
-                }
-                let tip = match &item.badge {
-                    Some(b) => format!("{}（{}）", item.title, b),
-                    None => item.title.clone(),
-                };
-                btn.setToolTip(Some(&NSString::from_str(&tip)));
-                effect.addSubview(&btn);
+                label.setFrame(CGRect::new(
+                    CGPoint::new(pad_x + 4.0, footer_h + pad_y + 8.0),
+                    CGSize::new(items_row_w, 18.0),
+                ));
+                label.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+                label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+                effect.addSubview(&label);
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    let row = idx / max_per_row;
+                    let col = idx % max_per_row;
+                    let bx = pad_x + col as f64 * (btn_size + gap);
+                    let by = footer_h + pad_y + (rows - 1 - row) as f64 * (btn_size + gap);
 
-                // Live unread badge pill (e.g. WeChat "8", MailMaster "999+")
-                if let Some(badge) = &item.badge {
-                    let bw = (badge.chars().count() as f64 * 6.2 + 7.0).clamp(15.0, 32.0);
-                    let bh = 13.0;
-                    let badge_lbl = NSTextField::labelWithString(&NSString::from_str(badge), mtm);
-                    badge_lbl.setFrame(CGRect::new(
-                        CGPoint::new(bx + btn_size - bw + 1.0, by + btn_size - bh - 1.0),
-                        CGSize::new(bw, bh),
-                    ));
-                    badge_lbl.setAlignment(NSTextAlignment::Center);
-                    badge_lbl.setFont(Some(&NSFont::boldSystemFontOfSize(8.5)));
-                    badge_lbl.setTextColor(Some(&NSColor::whiteColor()));
-                    badge_lbl.setWantsLayer(true);
-                    if let Some(blayer) = badge_lbl.layer() {
-                        blayer.setBackgroundColor(Some(&NSColor::systemRedColor().CGColor()));
-                        blayer.setCornerRadius(6.5);
-                        blayer.setMasksToBounds(true);
+                    let btn = NSButton::initWithFrame(
+                        mtm.alloc::<NSButton>(),
+                        CGRect::new(CGPoint::new(bx, by), CGSize::new(btn_size, btn_size)),
+                    );
+                    btn.setTitle(&NSString::from_str(""));
+                    btn.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+                    btn.setBordered(true);
+                    btn.setButtonType(NSButtonType::MomentaryPushIn);
+                    btn.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+                    btn.setShowsBorderOnlyWhileMouseInside(true);
+                    btn.setTag(idx as isize);
+                    unsafe {
+                        btn.setTarget(Some(&controller));
+                        btn.setAction(Some(sel!(handleClick:)));
                     }
-                    effect.addSubview(&badge_lbl);
+                    if let Some(img) = resolve_icon_for_item(item) {
+                        btn.setImage(Some(&img));
+                    }
+                    let tip = match &item.badge {
+                        Some(b) => format!("{}（{}）", item.title, b),
+                        None => item.title.clone(),
+                    };
+                    btn.setToolTip(Some(&NSString::from_str(&tip)));
+                    effect.addSubview(&btn);
+
+                    if let Some(badge) = &item.badge {
+                        let bw = (badge.chars().count() as f64 * 6.2 + 7.0).clamp(15.0, 32.0);
+                        let bh = 13.0;
+                        let badge_lbl =
+                            NSTextField::labelWithString(&NSString::from_str(badge), mtm);
+                        badge_lbl.setFrame(CGRect::new(
+                            CGPoint::new(bx + btn_size - bw + 1.0, by + btn_size - bh - 1.0),
+                            CGSize::new(bw, bh),
+                        ));
+                        badge_lbl.setAlignment(NSTextAlignment::Center);
+                        badge_lbl.setFont(Some(&NSFont::boldSystemFontOfSize(8.5)));
+                        badge_lbl.setTextColor(Some(&NSColor::whiteColor()));
+                        badge_lbl.setWantsLayer(true);
+                        if let Some(blayer) = badge_lbl.layer() {
+                            blayer.setBackgroundColor(Some(&NSColor::systemRedColor().CGColor()));
+                            blayer.setCornerRadius(6.5);
+                            blayer.setMasksToBounds(true);
+                        }
+                        effect.addSubview(&badge_lbl);
+                    }
                 }
             }
-        }
 
-        // Optional slim footer prompt when Accessibility is not yet granted
-        if !ax_trusted {
-            let ax_btn = NSButton::initWithFrame(
-                mtm.alloc::<NSButton>(),
-                CGRect::new(
-                    CGPoint::new(pad_x, 4.0),
-                    CGSize::new(panel_w - pad_x * 2.0, 20.0),
-                ),
+            if !ax_trusted {
+                let ax_btn = NSButton::initWithFrame(
+                    mtm.alloc::<NSButton>(),
+                    CGRect::new(
+                        CGPoint::new(pad_x, 4.0),
+                        CGSize::new(panel_w - pad_x * 2.0, 20.0),
+                    ),
+                );
+                ax_btn.setTitle(&NSString::from_str(
+                    "🔓 点此开启「辅助功能」，点击上方图标即可直接弹出原版菜单",
+                ));
+                ax_btn.setBordered(false);
+                ax_btn.setFont(Some(&NSFont::systemFontOfSize(10.5)));
+                ax_btn.setTag(-1003);
+                unsafe {
+                    ax_btn.setTarget(Some(&controller));
+                    ax_btn.setAction(Some(sel!(handleClick:)));
+                }
+                effect.addSubview(&ax_btn);
+            }
+
+            panel.setContentView(Some(&effect));
+            panel.orderFrontRegardless();
+
+            let panel_frame = panel.frame();
+            let anchor_x = mouse.x;
+            let anchor_y = mouse.y;
+
+            let is_outside = move |loc: CGPoint| -> bool {
+                let inside_panel = loc.x >= panel_frame.origin.x
+                    && loc.x <= panel_frame.origin.x + panel_frame.size.width
+                    && loc.y >= panel_frame.origin.y
+                    && loc.y <= panel_frame.origin.y + panel_frame.size.height;
+                let on_toggle =
+                    (loc.x - anchor_x).abs() <= 24.0 && (loc.y - anchor_y).abs() <= 24.0;
+                !inside_panel && !on_toggle
+            };
+
+            let global_block = RcBlock::new(move |_ev: std::ptr::NonNull<NSEvent>| {
+                if is_outside(NSEvent::mouseLocation()) {
+                    hide_panel_internal();
+                }
+            });
+            let global_monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::RightMouseDown
+                    | NSEventMask::OtherMouseDown,
+                &global_block,
             );
-            ax_btn.setTitle(&NSString::from_str(
-                "🔓 点此开启「辅助功能」，点击上方图标即可直接弹出原版菜单",
-            ));
-            ax_btn.setBordered(false);
-            ax_btn.setFont(Some(&NSFont::systemFontOfSize(10.5)));
-            ax_btn.setTag(-1003);
-            unsafe {
-                ax_btn.setTarget(Some(&controller));
-                ax_btn.setAction(Some(sel!(handleClick:)));
-            }
-            effect.addSubview(&ax_btn);
-        }
 
-        panel.setContentView(Some(&effect));
-        panel.orderFrontRegardless();
+            // Local monitor so clicking MacPulse's own main window also dismisses the Ice Bar cleanly!
+            let local_block = RcBlock::new(move |ev: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
+                if is_outside(NSEvent::mouseLocation()) {
+                    hide_panel_internal();
+                }
+                ev.as_ptr()
+            });
+            let local_monitor = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::LeftMouseDown
+                        | NSEventMask::RightMouseDown
+                        | NSEventMask::OtherMouseDown,
+                    &local_block,
+                )
+            };
 
-        // Global outside-click monitor so clicking anywhere outside dismisses the Ice Bar cleanly!
-        let panel_frame = panel.frame();
-        let block = RcBlock::new(move |_ev: std::ptr::NonNull<NSEvent>| {
-            let loc = NSEvent::mouseLocation();
-            let inside = loc.x >= panel_frame.origin.x
-                && loc.x <= panel_frame.origin.x + panel_frame.size.width
-                && loc.y >= panel_frame.origin.y
-                && loc.y <= panel_frame.origin.y + panel_frame.size.height;
-            if !inside {
-                hide_panel_internal(true);
-            }
-        });
-        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown
-                | NSEventMask::RightMouseDown
-                | NSEventMask::OtherMouseDown,
-            &block,
-        );
-
-        PANEL_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            st.panel = Some(panel);
-            st.controller = Some(controller);
-            st.global_monitor = monitor;
+            // Atomically replace & cleanly remove any previous monitor outside borrow (zero leaks, zero unwrap!)
+            let (old_g, old_l) = PANEL_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.panel = Some(panel);
+                st.controller = Some(controller);
+                (
+                    std::mem::replace(&mut st.global_monitor, global_monitor),
+                    std::mem::replace(&mut st.local_monitor, local_monitor),
+                )
+            });
+            remove_monitors_if_any(old_g, old_l);
         });
     }
 }
@@ -1297,10 +1334,18 @@ pub fn toggle_ice_bar(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "macos")]
-pub fn hide_ice_bar(app: &tauri::AppHandle) {
-    let _ = app.run_on_main_thread(|| {
-        imp::hide_panel_on_main_thread();
-    });
+pub fn refresh_hidden_items_cache() {
+    imp::refresh_cache_background_dedup();
+}
+
+#[cfg(target_os = "macos")]
+pub fn hide_panel_on_main_thread() {
+    imp::hide_panel_on_main_thread();
+}
+
+#[cfg(target_os = "macos")]
+pub fn toggle_panel_on_main_thread(app: &tauri::AppHandle) {
+    imp::toggle_panel_on_main_thread(app);
 }
 
 #[cfg(target_os = "macos")]
@@ -1315,13 +1360,13 @@ pub fn request_accessibility_permission() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn hidden_items_count() -> usize {
-    imp::discover_hidden_items().len()
+    imp::cached_hidden_count()
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn toggle_ice_bar(_app: &tauri::AppHandle) {}
 #[cfg(not(target_os = "macos"))]
-pub fn hide_ice_bar(_app: &tauri::AppHandle) {}
+pub fn refresh_hidden_items_cache() {}
 #[cfg(not(target_os = "macos"))]
 pub fn is_accessibility_trusted() -> bool {
     false

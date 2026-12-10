@@ -422,6 +422,7 @@ export interface DeleteProgressEvent {
 
 export type MenuBarPet = "rabbit" | "cat" | "dog" | "pulse";
 export type MenuBarFillMetric = "disk" | "memory" | "solid";
+export type MenuBarLeftClickMode = "ice_bar" | "expand_top";
 
 export interface MenuBarConfig {
   pet: MenuBarPet;
@@ -432,6 +433,15 @@ export interface MenuBarConfig {
   organizer_enabled: boolean;
   organizer_collapsed: boolean;
   organizer_auto_collapse_secs: number;
+  left_click_mode: MenuBarLeftClickMode;
+  hover_show_ice_bar: boolean;
+}
+
+export interface NotchDisplayStatus {
+  supported: boolean;
+  notch_hidden: boolean;
+  current_resolution: string;
+  alternate_resolution: string;
 }
 
 export interface SleepBlocker {

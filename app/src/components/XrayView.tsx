@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Box,
@@ -19,6 +19,7 @@ import {
   XrayCategory,
 } from "../types";
 import { formatBytes } from "../format";
+import { SortDir, SortHeader, nextSortState } from "./SortHeader";
 
 interface XrayViewProps {
   onRevealPath: (path: string) => void;
@@ -58,6 +59,17 @@ export const XrayView: React.FC<XrayViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [catFilter, setCatFilter] = useState<"all" | XrayCategory>("all");
+  const [search, setSearch] = useState("");
+  const [sortKey, setSortKey] = useState<"size" | "files" | "name" | "category">("size");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+
+  const handleSort = (col: "size" | "files" | "name" | "category") => {
+    const next = nextSortState(sortKey, sortDir, col, (k) =>
+      k === "size" || k === "files" ? "desc" : "asc"
+    );
+    setSortKey(next.key);
+    setSortDir(next.dir);
+  };
 
   const runScan = useCallback(async () => {
     setLoading(true);
@@ -127,9 +139,35 @@ export const XrayView: React.FC<XrayViewProps> = ({
     }
   };
 
-  const visibleItems = (data?.items ?? []).filter(
-    (it) => catFilter === "all" || it.category === catFilter
-  );
+  const visibleItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const filtered = (data?.items ?? []).filter((it) => {
+      if (catFilter !== "all" && it.category !== catFilter) return false;
+      if (
+        q &&
+        !it.name.toLowerCase().includes(q) &&
+        !it.path.toLowerCase().includes(q) &&
+        !it.explanation.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const m = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      switch (sortKey) {
+        case "files":
+          return (a.file_count - b.file_count) * m;
+        case "name":
+          return a.name.localeCompare(b.name) * m;
+        case "category":
+          return a.category.localeCompare(b.category) * m || b.size_bytes - a.size_bytes;
+        case "size":
+        default:
+          return (a.size_bytes - b.size_bytes) * m;
+      }
+    });
+  }, [data, catFilter, search, sortKey, sortDir]);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-3">
@@ -287,16 +325,31 @@ export const XrayView: React.FC<XrayViewProps> = ({
 
       {/* Culprits List */}
       <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
-        <div className="flex items-center justify-between px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
-          <span>隐藏空间元凶明细（{visibleItems.length} 项）</span>
-          {catFilter !== "all" && (
-            <button
-              onClick={() => setCatFilter("all")}
-              className="text-cyan-300 hover:underline cursor-pointer"
-            >
-              显示全部分类
-            </button>
-          )}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
+          <div className="flex items-center gap-2">
+            <span>隐藏空间元凶明细（{visibleItems.length} 项）</span>
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="筛应用或路径..."
+              className="px-2 py-0.5 text-[11px] w-36 rounded bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
+            />
+            {catFilter !== "all" && (
+              <button
+                onClick={() => setCatFilter("all")}
+                className="text-cyan-300 hover:underline cursor-pointer"
+              >
+                显示全部分类
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2.5">
+            <SortHeader label="名称" column="name" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+            <SortHeader label="分类" column="category" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+            <SortHeader label="文件数" column="files" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+            <SortHeader label="大小" column="size" activeColumn={sortKey} dir={sortDir} onSort={handleSort} />
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
