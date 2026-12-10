@@ -420,10 +420,12 @@ export interface DeleteProgressEvent {
   done: boolean;
 }
 
-export type MenuBarPet = "cat" | "dog" | "rabbit" | "pulse";
+export type MenuBarPet = "rabbit" | "cat" | "dog" | "pulse";
+export type MenuBarFillMetric = "disk" | "memory" | "solid";
 
 export interface MenuBarConfig {
   pet: MenuBarPet;
+  fill_metric: MenuBarFillMetric;
   show_cpu_mem: boolean;
   show_disk_health: boolean;
   show_battery: boolean;

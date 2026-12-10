@@ -1,4 +1,6 @@
+mod ice_bar;
 mod menubar_hide;
+mod pet_render;
 
 use macpulse_core::{
     MacPulseEngine,
@@ -42,7 +44,7 @@ use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
     image::Image,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
@@ -53,17 +55,24 @@ fn default_auto_collapse() -> u64 {
     10
 }
 fn default_pet() -> String {
-    "cat".to_string()
+    "rabbit".to_string()
+}
+fn default_fill_metric() -> String {
+    "disk".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuBarConfig {
-    /// "cat" | "dog" | "rabbit" | "pulse"
+    /// "rabbit" | "cat" | "dog" | "pulse"
     #[serde(default = "default_pet")]
     pub pet: String,
-    #[serde(default = "default_true")]
+    /// What the liquid water level inside the pet represents: "disk" | "memory" | "solid"
+    #[serde(default = "default_fill_metric")]
+    pub fill_metric: String,
+    /// Extra text next to icon (default false: pure icon-only minimal look!)
+    #[serde(default)]
     pub show_cpu_mem: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_disk_health: bool,
     #[serde(default)]
     pub show_battery: bool,
@@ -81,9 +90,10 @@ pub struct MenuBarConfig {
 impl Default for MenuBarConfig {
     fn default() -> Self {
         Self {
-            pet: "cat".to_string(),
-            show_cpu_mem: true,
-            show_disk_health: true,
+            pet: "rabbit".to_string(),
+            fill_metric: "disk".to_string(),
+            show_cpu_mem: false,
+            show_disk_health: false,
             show_battery: false,
             organizer_enabled: true,
             organizer_collapsed: false,
@@ -98,6 +108,14 @@ fn pet_to_code(pet: &str) -> u8 {
         "dog" => 1,
         "rabbit" => 2,
         _ => 3,
+    }
+}
+
+fn fill_metric_to_code(m: &str) -> u8 {
+    match m {
+        "memory" => 1,
+        "solid" => 2,
+        _ => 0, // "disk"
     }
 }
 
@@ -126,7 +144,10 @@ struct EngineState {
     engine: Arc<Mutex<MacPulseEngine>>,
     menubar_cfg: Arc<Mutex<MenuBarConfig>>,
     active_pet: Arc<AtomicU8>,
+    fill_metric: Arc<AtomicU8>,
     cpu_x10: Arc<AtomicU32>,
+    disk_pct_x10: Arc<AtomicU32>,
+    mem_pct_x10: Arc<AtomicU32>,
     auto_collapse_gen: Arc<AtomicU64>,
 }
 
@@ -158,7 +179,24 @@ fn schedule_auto_collapse_if_needed(app: &AppHandle, state: &EngineState, cfg: &
     });
 }
 
-fn toggle_organizer_collapsed(app: &AppHandle) -> Result<MenuBarConfig, String> {
+pub(crate) fn recollapse_if_still_enabled(app: &AppHandle) {
+    let state = app.state::<EngineState>();
+    let updated = {
+        let Ok(mut g) = state.menubar_cfg.lock() else {
+            return;
+        };
+        if !g.organizer_enabled {
+            return;
+        }
+        g.organizer_collapsed = true;
+        save_menubar_config(&g);
+        g.clone()
+    };
+    menubar_hide::apply_organizer_state(app, true, true);
+    let _ = app.emit("macpulse-menubar-config", updated);
+}
+
+pub(crate) fn toggle_organizer_collapsed(app: &AppHandle) -> Result<MenuBarConfig, String> {
     let state = app.state::<EngineState>();
     let updated = {
         let mut g = state
@@ -198,7 +236,11 @@ fn set_menubar_config_cmd(
     let normalized = MenuBarConfig {
         pet: match config.pet.as_str() {
             "cat" | "dog" | "rabbit" | "pulse" => config.pet,
-            _ => "cat".to_string(),
+            _ => "rabbit".to_string(),
+        },
+        fill_metric: match config.fill_metric.as_str() {
+            "disk" | "memory" | "solid" => config.fill_metric,
+            _ => "disk".to_string(),
         },
         show_cpu_mem: config.show_cpu_mem,
         show_disk_health: config.show_disk_health,
@@ -215,6 +257,9 @@ fn set_menubar_config_cmd(
     state
         .active_pet
         .store(pet_to_code(&normalized.pet), Ordering::Relaxed);
+    state
+        .fill_metric
+        .store(fill_metric_to_code(&normalized.fill_metric), Ordering::Relaxed);
     {
         let mut guard = state
             .menubar_cfg
@@ -235,6 +280,45 @@ fn set_menubar_config_cmd(
 #[tauri::command]
 fn toggle_menubar_organizer_cmd(app: AppHandle) -> Result<MenuBarConfig, String> {
     toggle_organizer_collapsed(&app)
+}
+
+#[tauri::command]
+fn open_menubar_settings_cmd() -> Result<(), String> {
+    Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.ControlCenter-Settings.extension")
+        .spawn()
+        .map_err(|e| format!("无法打开系统菜单栏设置: {e}"))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IceBarStatus {
+    pub accessibility_trusted: bool,
+    pub hidden_count: usize,
+}
+
+#[tauri::command]
+fn get_ice_bar_status_cmd() -> IceBarStatus {
+    IceBarStatus {
+        accessibility_trusted: ice_bar::is_accessibility_trusted(),
+        hidden_count: ice_bar::hidden_items_count(),
+    }
+}
+
+#[tauri::command]
+fn request_accessibility_cmd() -> bool {
+    ice_bar::request_accessibility_permission()
+}
+
+#[tauri::command]
+fn toggle_ice_bar_cmd(app: AppHandle) {
+    ice_bar::toggle_ice_bar(&app);
+}
+
+#[tauri::command]
+fn reset_menubar_positions_cmd(app: AppHandle) {
+    menubar_hide::reset_preferred_positions();
+    app.restart();
 }
 
 #[tauri::command]
@@ -832,7 +916,99 @@ async fn uninstall_paths_cmd(
     .map_err(|e| format!("Uninstall task failed: {e}"))
 }
 
-fn show_main_window(app: &AppHandle) {
+fn build_unified_tray_menu(
+    app: &AppHandle,
+    vitals_line: &str,
+    collapsed: bool,
+    auto_secs: u64,
+    organizer_enabled: bool,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let show_item = MenuItem::with_id(app, "show", "⚡ 打开 MacPulse 主面板", true, None::<&str>)?;
+    let status_item = MenuItem::with_id(app, "status_vitals", vitals_line, false, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+
+    let toggle_label = if !organizer_enabled {
+        "📂 开启状态栏收纳并收起左侧图标".to_string()
+    } else if collapsed {
+        if auto_secs > 0 {
+            format!("📂 展开隐藏图标（{auto_secs}秒自动收起）")
+        } else {
+            "📂 展开隐藏图标".to_string()
+        }
+    } else {
+        "📁 立即收起左侧图标".to_string()
+    };
+    let ice_bar_item = MenuItem::with_id(
+        app,
+        "toggle_ice_bar",
+        "🧊 弹出下方悬浮图标栏（Ice Bar · 左键小兔子直达）",
+        true,
+        None::<&str>,
+    )?;
+    let toggle_org = MenuItem::with_id(app, "toggle_organizer", toggle_label, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+
+    // Compact native Submenu for Pet & Water Level customization
+    let pet_rabbit = MenuItem::with_id(app, "pet_rabbit", "🐇 装水小兔", true, None::<&str>)?;
+    let pet_cat = MenuItem::with_id(app, "pet_cat", "🐱 装水小猫", true, None::<&str>)?;
+    let pet_dog = MenuItem::with_id(app, "pet_dog", "🐕 装水小狗", true, None::<&str>)?;
+    let pet_pulse = MenuItem::with_id(app, "pet_pulse", "⚡ 经典脉冲图标（静态）", true, None::<&str>)?;
+    let sub_sep = PredefinedMenuItem::separator(app)?;
+    let fill_disk = MenuItem::with_id(app, "fill_disk", "💧 水位表示：磁盘占用率", true, None::<&str>)?;
+    let fill_memory = MenuItem::with_id(app, "fill_memory", "💧 水位表示：内存占用率", true, None::<&str>)?;
+    let fill_solid = MenuItem::with_id(app, "fill_solid", "⬛ 外观：纯实心剪影", true, None::<&str>)?;
+    let pet_submenu = Submenu::with_items(
+        app,
+        "🎨 切换萌宠与水位含义",
+        true,
+        &[
+            &pet_rabbit,
+            &pet_cat,
+            &pet_dog,
+            &pet_pulse,
+            &sub_sep,
+            &fill_disk,
+            &fill_memory,
+            &fill_solid,
+        ],
+    )?;
+
+    let awake_item = MenuItem::with_id(
+        app,
+        "toggle_awake",
+        "☕ 切换防休眠 (Sleep Guard)",
+        true,
+        None::<&str>,
+    )?;
+    let sys_menubar = MenuItem::with_id(
+        app,
+        "org_sys_settings",
+        "⚙️ 系统「菜单栏」应用显隐设置...",
+        true,
+        None::<&str>,
+    )?;
+    let sep3 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 MacPulse", true, None::<&str>)?;
+
+    Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &status_item,
+            &sep1,
+            &ice_bar_item,
+            &toggle_org,
+            &sep2,
+            &pet_submenu,
+            &awake_item,
+            &sys_menubar,
+            &sep3,
+            &quit_item,
+        ],
+    )
+}
+
+pub(crate) fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -845,18 +1021,27 @@ fn show_main_window(app: &AppHandle) {
 pub fn run() {
     let initial_cfg = load_menubar_config();
     let initial_pet_code = pet_to_code(&initial_cfg.pet);
+    let initial_fill_code = fill_metric_to_code(&initial_cfg.fill_metric);
     tauri::Builder::default()
         .manage(EngineState {
             engine: Arc::new(Mutex::new(MacPulseEngine::new())),
             menubar_cfg: Arc::new(Mutex::new(initial_cfg)),
             active_pet: Arc::new(AtomicU8::new(initial_pet_code)),
+            fill_metric: Arc::new(AtomicU8::new(initial_fill_code)),
             cpu_x10: Arc::new(AtomicU32::new(80)),
+            disk_pct_x10: Arc::new(AtomicU32::new(500)),
+            mem_pct_x10: Arc::new(AtomicU32::new(500)),
             auto_collapse_gen: Arc::new(AtomicU64::new(0)),
         })
         .invoke_handler(tauri::generate_handler![
             get_menubar_config_cmd,
             set_menubar_config_cmd,
             toggle_menubar_organizer_cmd,
+            open_menubar_settings_cmd,
+            get_ice_bar_status_cmd,
+            request_accessibility_cmd,
+            toggle_ice_bar_cmd,
+            reset_menubar_positions_cmd,
             get_system_snapshot,
             get_process_snapshot,
             get_listening_ports,
@@ -910,98 +1095,9 @@ pub fn run() {
             remove_login_item_cmd,
         ])
         .setup(|app| {
-            let show_item = MenuItem::with_id(app, "show", "打开 MacPulse 主面板", true, None::<&str>)?;
-            let status_disk_item = MenuItem::with_id(
-                app,
-                "status_disk",
-                "💾 磁盘健康：读取中...",
-                false,
-                None::<&str>,
-            )?;
-            let awake_item = MenuItem::with_id(
-                app,
-                "toggle_awake",
-                "☕ 切换防休眠 (Sleep Guard)",
-                true,
-                None::<&str>,
-            )?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let pet_cat = MenuItem::with_id(app, "pet_cat", "🐱 萌宠：奔跑小猫", true, None::<&str>)?;
-            let pet_dog = MenuItem::with_id(app, "pet_dog", "🐕 萌宠：奔跑小狗", true, None::<&str>)?;
-            let pet_rabbit = MenuItem::with_id(app, "pet_rabbit", "🐇 萌宠：蹦跳小兔", true, None::<&str>)?;
-            let pet_pulse = MenuItem::with_id(app, "pet_pulse", "⚡ 经典脉冲图标（静态）", true, None::<&str>)?;
-            let toggle_disk_text = MenuItem::with_id(
-                app,
-                "toggle_disk_health",
-                "💾 显示/隐藏顶部磁盘健康",
-                true,
-                None::<&str>,
-            )?;
-            let toggle_organizer_item = MenuItem::with_id(
-                app,
-                "toggle_organizer",
-                "📂 展开/收起隐藏的状态栏图标",
-                true,
-                None::<&str>,
-            )?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出 MacPulse", true, None::<&str>)?;
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &status_disk_item,
-                    &toggle_organizer_item,
-                    &awake_item,
-                    &sep1,
-                    &pet_cat,
-                    &pet_dog,
-                    &pet_rabbit,
-                    &pet_pulse,
-                    &toggle_disk_text,
-                    &sep2,
-                    &quit_item,
-                ],
-            )?;
-
-            // Pre-decode all 10 smooth Retina 44x44 monochrome template frames per pet ONCE!
-            let pulse_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?.to_owned();
-            let cat_frames: Vec<Image<'static>> = vec![
-                Image::from_bytes(include_bytes!("../icons/pets/cat_0.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_1.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_2.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_3.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_4.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_5.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_6.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_7.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_8.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/cat_9.png"))?.to_owned(),
-            ];
-            let dog_frames: Vec<Image<'static>> = vec![
-                Image::from_bytes(include_bytes!("../icons/pets/dog_0.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_1.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_2.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_3.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_4.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_5.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_6.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_7.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_8.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/dog_9.png"))?.to_owned(),
-            ];
-            let rabbit_frames: Vec<Image<'static>> = vec![
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_0.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_1.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_2.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_3.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_4.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_5.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_6.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_7.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_8.png"))?.to_owned(),
-                Image::from_bytes(include_bytes!("../icons/pets/rabbit_9.png"))?.to_owned(),
-            ];
+            // Seed notch-safe default right-edge positions BEFORE creating status items so MacPulse
+            // never gets buried behind the MacBook notch on crowded menu bars!
+            menubar_hide::ensure_default_preferred_positions();
 
             let boot_cfg = app
                 .state::<EngineState>()
@@ -1009,23 +1105,95 @@ pub fn run() {
                 .lock()
                 .map(|c| c.clone())
                 .unwrap_or_default();
-            let initial_icon = match boot_cfg.pet.as_str() {
-                "dog" => dog_frames[0].clone(),
-                "rabbit" => rabbit_frames[0].clone(),
-                "pulse" => pulse_icon.clone(),
-                _ => cat_frames[0].clone(),
+
+            let vitals_line_cache: Arc<Mutex<String>> =
+                Arc::new(Mutex::new("📊 系统状态：读取中...".to_string()));
+
+            let menu = build_unified_tray_menu(
+                app.handle(),
+                "📊 系统状态：读取中...",
+                boot_cfg.organizer_collapsed,
+                boot_cfg.organizer_auto_collapse_secs,
+                boot_cfg.organizer_enabled,
+            )?;
+
+            // Load dual-channel (outline + interior) liquid pet masks once!
+            let pulse_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?.to_owned();
+            let mask_lib = Arc::new(
+                pet_render::PetMaskLibrary::load_embedded()
+                    .map_err(|e| std::io::Error::other(e))?,
+            );
+
+            let boot_pet_code = pet_to_code(&boot_cfg.pet);
+            let boot_fill_solid = boot_cfg.fill_metric == "solid";
+            let initial_icon = if boot_pet_code == 3 {
+                pulse_icon.clone()
+            } else {
+                mask_lib.render_frames(boot_pet_code, 55.0, boot_fill_solid)[0].clone()
             };
 
-            let _tray = TrayIconBuilder::with_id("macpulse-tray")
-                .icon_templated(initial_icon)
-                .title(" MacPulse")
-                .tooltip("MacPulse — 奔跑速度反映 CPU 负载 · 右键切换萌宠、磁盘状态与图标收纳")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+            let vitals_for_menu = Arc::clone(&vitals_line_cache);
+
+            // ONE SINGLE UNIFIED TRAY ICON (the liquid-filled bunny/cat/dog!)
+            let _tray = if boot_pet_code == 3 || boot_fill_solid {
+                TrayIconBuilder::with_id("macpulse-tray").icon_templated(initial_icon)
+            } else {
+                TrayIconBuilder::with_id("macpulse-tray").icon(initial_icon)
+            }
+            .title("")
+            .tooltip("MacPulse · 左键=弹出下方悬浮图标栏(Ice Bar) · 右键=控制菜单 · 奔跑=CPU · 水位=磁盘")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    let app = tray.app_handle();
+                    let organizer_on = app
+                        .state::<EngineState>()
+                        .menubar_cfg
+                        .lock()
+                        .map(|c| c.organizer_enabled)
+                        .unwrap_or(true);
+                    if organizer_on {
+                        ice_bar::toggle_ice_bar(app);
+                    } else {
+                        show_main_window(app);
+                    }
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => {
+                    ice_bar::hide_ice_bar(tray.app_handle());
+                }
+                _ => {}
+            })
+            .on_menu_event(move |app, event| {
+                let id = event.id.as_ref();
+                match id {
                     "show" => show_main_window(app),
+                    "toggle_ice_bar" => ice_bar::toggle_ice_bar(app),
                     "toggle_organizer" => {
-                        let _ = toggle_organizer_collapsed(app);
+                        if let Ok(updated) = toggle_organizer_collapsed(app) {
+                            let vline = vitals_for_menu
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|_| "📊 系统状态".to_string());
+                            if let Ok(new_menu) = build_unified_tray_menu(
+                                app,
+                                &vline,
+                                updated.organizer_collapsed,
+                                updated.organizer_auto_collapse_secs,
+                                updated.organizer_enabled,
+                            ) && let Some(t) = app.tray_by_id("macpulse-tray")
+                            {
+                                let _ = t.set_menu(Some(new_menu));
+                            }
+                        }
                     }
                     "toggle_awake" => {
                         let state = app.state::<EngineState>();
@@ -1034,7 +1202,7 @@ pub fn run() {
                         }
                     }
                     "pet_cat" | "pet_dog" | "pet_rabbit" | "pet_pulse" => {
-                        let pet_id = event.id.as_ref().trim_start_matches("pet_").to_string();
+                        let pet_id = id.trim_start_matches("pet_").to_string();
                         let state = app.state::<EngineState>();
                         state.active_pet.store(pet_to_code(&pet_id), Ordering::Relaxed);
                         if let Ok(mut cfg) = state.menubar_cfg.lock() {
@@ -1043,13 +1211,20 @@ pub fn run() {
                             let _ = app.emit("macpulse-menubar-config", cfg.clone());
                         }
                     }
-                    "toggle_disk_health" => {
+                    "fill_disk" | "fill_memory" | "fill_solid" => {
+                        let metric = id.trim_start_matches("fill_").to_string();
                         let state = app.state::<EngineState>();
+                        state
+                            .fill_metric
+                            .store(fill_metric_to_code(&metric), Ordering::Relaxed);
                         if let Ok(mut cfg) = state.menubar_cfg.lock() {
-                            cfg.show_disk_health = !cfg.show_disk_health;
+                            cfg.fill_metric = metric;
                             save_menubar_config(&cfg);
                             let _ = app.emit("macpulse-menubar-config", cfg.clone());
                         }
+                    }
+                    "org_sys_settings" => {
+                        let _ = open_menubar_settings_cmd();
                     }
                     "quit" => {
                         let state = app.state::<EngineState>();
@@ -1059,100 +1234,109 @@ pub fn run() {
                         app.exit(0);
                     }
                     _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+                }
+            })
+            .build(app)?;
 
-            // Second compact tray button: Menu Bar Organizer Toggle (`‹` / `›`) right next to the separator!
-            let _org_tray = TrayIconBuilder::with_id("macpulse-organizer")
-                .title(if boot_cfg.organizer_collapsed { "‹" } else { "›" })
-                .tooltip("MacPulse 状态栏收纳：点击展开/隐藏左侧图标 · 按住 ⌘ 拖动图标到 │ 左侧")
-                .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let _ = toggle_organizer_collapsed(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            // Delay divider creation by 350ms so ControlCenter places `macpulse-tray` FIRST,
+            // guaranteeing `│` is ALWAYS strictly to the LEFT of the bunny!
+            let init_handle = app.handle().clone();
+            let init_enabled = boot_cfg.organizer_enabled;
+            let init_collapsed = boot_cfg.organizer_collapsed;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(350));
+                menubar_hide::apply_organizer_state(&init_handle, init_enabled, init_collapsed);
+            });
 
-            // Initialize the native AppKit `NSStatusItem` collapsible separator (`│` / 10,000px curtain)
-            menubar_hide::apply_organizer_state(
-                app.handle(),
-                boot_cfg.organizer_enabled,
-                boot_cfg.organizer_collapsed,
-            );
-
-            // THREAD 1 (LOCK-FREE PURE ANIMATOR): ZERO mutex locks, ZERO subprocesses!
-            // Reads live `cpu_x10` & `active_pet` atomically and swaps pre-decoded 10-frame Retina icons smoothly.
+            // THREAD 1 (LOCK-FREE LIQUID PET ANIMATOR): ZERO mutex locks, ZERO subprocesses!
+            // Re-bakes the 10 sloshing water frames ONLY when pet/fill_metric changes or fill % shifts by >= 2%!
             let anim_handle = app.handle().clone();
             let anim_pet = Arc::clone(&app.state::<EngineState>().active_pet);
+            let anim_fill_metric = Arc::clone(&app.state::<EngineState>().fill_metric);
             let anim_cpu = Arc::clone(&app.state::<EngineState>().cpu_x10);
+            let anim_disk = Arc::clone(&app.state::<EngineState>().disk_pct_x10);
+            let anim_mem = Arc::clone(&app.state::<EngineState>().mem_pct_x10);
+            let anim_masks = Arc::clone(&mask_lib);
             std::thread::spawn(move || {
                 let mut frame_idx: usize = 0;
-                let mut last_pet_code: u8 = 255;
+                let mut cached_pet: u8 = 255;
+                let mut cached_metric: u8 = 255;
+                let mut cached_bucket: i32 = -100;
+                let mut baked_frames: Vec<Image<'static>> = Vec::new();
 
                 loop {
                     let pet_code = anim_pet.load(Ordering::Relaxed);
+                    let metric_code = anim_fill_metric.load(Ordering::Relaxed);
                     let cpu_pct = anim_cpu.load(Ordering::Relaxed) as f32 / 10.0;
+                    let fill_pct = match metric_code {
+                        1 => anim_mem.load(Ordering::Relaxed) as f32 / 10.0,
+                        _ => anim_disk.load(Ordering::Relaxed) as f32 / 10.0,
+                    };
+                    // Quantize fill % into 2% buckets so we only re-composite when visually different
+                    let bucket = (fill_pct / 2.0).round() as i32;
 
                     if let Some(tray) = anim_handle.tray_by_id("macpulse-tray") {
-                        let frames: Option<&[Image<'static>]> = match pet_code {
-                            0 => Some(&cat_frames),
-                            1 => Some(&dog_frames),
-                            2 => Some(&rabbit_frames),
-                            _ => None,
-                        };
-                        if let Some(fset) = frames {
-                            let icon = fset[frame_idx % fset.len()].clone();
-                            let _ = tray.set_icon_templated(Some(icon));
+                        if pet_code == 3 {
+                            if cached_pet != 3 {
+                                let _ = tray.set_icon_templated(Some(pulse_icon.clone()));
+                                cached_pet = 3;
+                                baked_frames.clear();
+                            }
+                        } else {
+                            if pet_code != cached_pet
+                                || metric_code != cached_metric
+                                || (metric_code != 2 && bucket != cached_bucket)
+                                || baked_frames.is_empty()
+                            {
+                                baked_frames = anim_masks.render_frames(
+                                    pet_code,
+                                    fill_pct,
+                                    metric_code == 2,
+                                );
+                                cached_pet = pet_code;
+                                cached_metric = metric_code;
+                                cached_bucket = bucket;
+                            }
+                            let icon = baked_frames[frame_idx % baked_frames.len()].clone();
+                            if metric_code == 2 {
+                                // Solid monochrome mode uses native template tinting
+                                let _ = tray.set_icon_templated(Some(icon));
+                            } else {
+                                // Vivid full-color liquid-glass mode!
+                                let _ = tray.set_icon(Some(icon));
+                            }
                             frame_idx = frame_idx.wrapping_add(1);
-                            last_pet_code = pet_code;
-                        } else if last_pet_code != 3 {
-                            let _ = tray.set_icon_templated(Some(pulse_icon.clone()));
-                            last_pet_code = 3;
                         }
                     }
 
-                    // Smooth continuous frame pacing (10 frames/cycle -> ~9 to 35 fps!)
+                    // Smooth, low-CPU pacing tuned for macOS 26 ControlCenter XPC
                     let delay_ms = if pet_code == 3 {
-                        400
-                    } else if cpu_pct >= 85.0 {
-                        28
-                    } else if cpu_pct >= 60.0 {
-                        40
-                    } else if cpu_pct >= 30.0 {
-                        58
-                    } else if cpu_pct >= 10.0 {
-                        82
+                        500
+                    } else if cpu_pct >= 75.0 {
+                        75
+                    } else if cpu_pct >= 45.0 {
+                        110
+                    } else if cpu_pct >= 20.0 {
+                        160
                     } else {
-                        115
+                        220
                     };
                     std::thread::sleep(Duration::from_millis(delay_ms));
                 }
             });
 
-            // THREAD 2 (VITALS & DISK HEALTH SAMPLER): Runs cleanly every 3s without ever blocking animation!
+            // THREAD 2 (VITALS & UNIFIED DROPDOWN UPDATER): Runs cleanly every 3s without ever blocking animation!
             let vitals_handle = app.handle().clone();
             let vitals_engine = Arc::clone(&app.state::<EngineState>().engine);
             let vitals_cfg = Arc::clone(&app.state::<EngineState>().menubar_cfg);
             let vitals_cpu = Arc::clone(&app.state::<EngineState>().cpu_x10);
-            let disk_menu_item = status_disk_item.clone();
+            let vitals_disk = Arc::clone(&app.state::<EngineState>().disk_pct_x10);
+            let vitals_mem = Arc::clone(&app.state::<EngineState>().mem_pct_x10);
+            let vitals_line_shared = Arc::clone(&vitals_line_cache);
             std::thread::spawn(move || {
                 let mut last_lid_at = Instant::now() - Duration::from_secs(30);
+                let mut last_menu_refresh = Instant::now() - Duration::from_secs(30);
+                let mut last_menu_sig: (bool, bool, String) = (false, false, String::new());
                 let mut last_title = String::new();
                 let mut lid_disabled = is_lid_sleep_disabled();
 
@@ -1171,6 +1355,8 @@ pub fn run() {
                             }
                         };
                     vitals_cpu.store((cpu_pct * 10.0) as u32, Ordering::Relaxed);
+                    vitals_disk.store((disk_used_pct * 10.0) as u32, Ordering::Relaxed);
+                    vitals_mem.store((mem_pct * 10.0) as u32, Ordering::Relaxed);
 
                     let free_gb = disk_free_bytes as f64 / 1_000_000_000.0;
                     let health_label = if disk_used_pct >= 90.0 {
@@ -1180,16 +1366,55 @@ pub fn run() {
                     } else {
                         "🟢 健康"
                     };
-                    let _ = disk_menu_item.set_text(format!(
-                        "💾 磁盘剩余 {:.1} GB（已用 {:.0}% · {health_label}）",
-                        free_gb, disk_used_pct
-                    ));
+                    let vline = format!(
+                        "📊 CPU {:.0}% · 内存 {:.0}% · 磁盘 {:.0}%（剩 {:.1}G · {health_label}）",
+                        cpu_pct, mem_pct, disk_used_pct, free_gb
+                    );
+                    if let Ok(mut slot) = vitals_line_shared.lock() {
+                        *slot = vline.clone();
+                    }
 
                     let cfg = vitals_cfg.lock().map(|c| c.clone()).unwrap_or_default();
+
+                    // Refresh unified bunny dropdown menu every 9s (or immediately when collapsed state changes)
+                    let state_changed = last_menu_sig.0 != cfg.organizer_collapsed
+                        || last_menu_sig.1 != cfg.organizer_enabled;
+                    if state_changed || last_menu_refresh.elapsed() >= Duration::from_secs(9) {
+                        let next_sig = (
+                            cfg.organizer_collapsed,
+                            cfg.organizer_enabled,
+                            vline.clone(),
+                        );
+                        if next_sig != last_menu_sig {
+                            if let Ok(new_menu) = build_unified_tray_menu(
+                                &vitals_handle,
+                                &vline,
+                                cfg.organizer_collapsed,
+                                cfg.organizer_auto_collapse_secs,
+                                cfg.organizer_enabled,
+                            ) && let Some(t) = vitals_handle.tray_by_id("macpulse-tray")
+                            {
+                                let _ = t.set_menu(Some(new_menu));
+                            }
+                            last_menu_sig = next_sig;
+                        }
+                        last_menu_refresh = Instant::now();
+                    }
+
                     if let Some(tray) = vitals_handle.tray_by_id("macpulse-tray") {
+                        let fill_desc = match cfg.fill_metric.as_str() {
+                            "memory" => format!("彩色水位=内存 {:.0}%", mem_pct),
+                            "solid" => "纯实心模式".to_string(),
+                            _ => format!("彩色水位=磁盘 {:.0}%（剩 {:.1} GB）", disk_used_pct, free_gb),
+                        };
+                        let _ = tray.set_tooltip(Some(&format!(
+                            "MacPulse · 左键=下方悬浮图标栏(Ice Bar) · 右键=菜单 · 奔跑=CPU {:.0}% · {fill_desc}",
+                            cpu_pct
+                        )));
+
                         let mut parts: Vec<String> = Vec::new();
                         if cfg.show_cpu_mem {
-                            parts.push(format!("{:.0}%·{:.0}%", cpu_pct, mem_pct));
+                            parts.push(format!("{:.0}%", cpu_pct));
                         }
                         if cfg.show_disk_health && disk_free_bytes > 0 {
                             let dot = if disk_used_pct >= 90.0 {
