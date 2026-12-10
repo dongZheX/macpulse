@@ -410,7 +410,7 @@ export function App() {
           className="drag-region h-11 flex items-center justify-end px-3"
         >
           <span className="pointer-events-none text-[10px] font-mono uppercase tracking-wider text-slate-500">
-            v0.3
+            v0.4
           </span>
         </div>
 

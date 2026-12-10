@@ -427,6 +427,9 @@ export interface MenuBarConfig {
   show_cpu_mem: boolean;
   show_disk_health: boolean;
   show_battery: boolean;
+  organizer_enabled: boolean;
+  organizer_collapsed: boolean;
+  organizer_auto_collapse_secs: number;
 }
 
 export interface SleepBlocker {

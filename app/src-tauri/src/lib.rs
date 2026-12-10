@@ -1,3 +1,5 @@
+mod menubar_hide;
+
 use macpulse_core::{
     MacPulseEngine,
     apps::{
@@ -34,7 +36,8 @@ use macpulse_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
@@ -43,13 +46,36 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 
+fn default_true() -> bool {
+    true
+}
+fn default_auto_collapse() -> u64 {
+    10
+}
+fn default_pet() -> String {
+    "cat".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuBarConfig {
     /// "cat" | "dog" | "rabbit" | "pulse"
+    #[serde(default = "default_pet")]
     pub pet: String,
+    #[serde(default = "default_true")]
     pub show_cpu_mem: bool,
+    #[serde(default = "default_true")]
     pub show_disk_health: bool,
+    #[serde(default)]
     pub show_battery: bool,
+    /// Enable zero-permission Hidden-Bar-style collapsible menu bar icon organizer
+    #[serde(default = "default_true")]
+    pub organizer_enabled: bool,
+    /// Current collapsed state (hides icons to the left of the `│` divider)
+    #[serde(default)]
+    pub organizer_collapsed: bool,
+    /// Auto re-collapse N seconds after expanding (0 = disabled)
+    #[serde(default = "default_auto_collapse")]
+    pub organizer_auto_collapse_secs: u64,
 }
 
 impl Default for MenuBarConfig {
@@ -59,7 +85,19 @@ impl Default for MenuBarConfig {
             show_cpu_mem: true,
             show_disk_health: true,
             show_battery: false,
+            organizer_enabled: true,
+            organizer_collapsed: false,
+            organizer_auto_collapse_secs: 10,
         }
+    }
+}
+
+fn pet_to_code(pet: &str) -> u8 {
+    match pet {
+        "cat" => 0,
+        "dog" => 1,
+        "rabbit" => 2,
+        _ => 3,
     }
 }
 
@@ -85,8 +123,61 @@ fn save_menubar_config(cfg: &MenuBarConfig) {
 }
 
 struct EngineState {
-    engine: Mutex<MacPulseEngine>,
-    menubar_cfg: Mutex<MenuBarConfig>,
+    engine: Arc<Mutex<MacPulseEngine>>,
+    menubar_cfg: Arc<Mutex<MenuBarConfig>>,
+    active_pet: Arc<AtomicU8>,
+    cpu_x10: Arc<AtomicU32>,
+    auto_collapse_gen: Arc<AtomicU64>,
+}
+
+fn schedule_auto_collapse_if_needed(app: &AppHandle, state: &EngineState, cfg: &MenuBarConfig) {
+    let epoch = state.auto_collapse_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    if !cfg.organizer_enabled || cfg.organizer_collapsed || cfg.organizer_auto_collapse_secs == 0 {
+        return;
+    }
+    let delay = cfg.organizer_auto_collapse_secs;
+    let app_clone = app.clone();
+    let cfg_arc = Arc::clone(&state.menubar_cfg);
+    let gen_arc = Arc::clone(&state.auto_collapse_gen);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(delay));
+        if gen_arc.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let updated = {
+            let Ok(mut g) = cfg_arc.lock() else { return };
+            if !g.organizer_enabled || g.organizer_collapsed {
+                return;
+            }
+            g.organizer_collapsed = true;
+            save_menubar_config(&g);
+            g.clone()
+        };
+        menubar_hide::apply_organizer_state(&app_clone, updated.organizer_enabled, true);
+        let _ = app_clone.emit("macpulse-menubar-config", updated);
+    });
+}
+
+fn toggle_organizer_collapsed(app: &AppHandle) -> Result<MenuBarConfig, String> {
+    let state = app.state::<EngineState>();
+    let updated = {
+        let mut g = state
+            .menubar_cfg
+            .lock()
+            .map_err(|_| "MenuBar config lock poisoned".to_string())?;
+        if !g.organizer_enabled {
+            g.organizer_enabled = true;
+            g.organizer_collapsed = true;
+        } else {
+            g.organizer_collapsed = !g.organizer_collapsed;
+        }
+        save_menubar_config(&g);
+        g.clone()
+    };
+    menubar_hide::apply_organizer_state(app, updated.organizer_enabled, updated.organizer_collapsed);
+    schedule_auto_collapse_if_needed(app, &state, &updated);
+    let _ = app.emit("macpulse-menubar-config", updated.clone());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -100,6 +191,7 @@ fn get_menubar_config_cmd(state: State<'_, EngineState>) -> Result<MenuBarConfig
 
 #[tauri::command]
 fn set_menubar_config_cmd(
+    app: AppHandle,
     state: State<'_, EngineState>,
     config: MenuBarConfig,
 ) -> Result<MenuBarConfig, String> {
@@ -111,27 +203,58 @@ fn set_menubar_config_cmd(
         show_cpu_mem: config.show_cpu_mem,
         show_disk_health: config.show_disk_health,
         show_battery: config.show_battery,
+        organizer_enabled: config.organizer_enabled,
+        organizer_collapsed: if config.organizer_enabled {
+            config.organizer_collapsed
+        } else {
+            false
+        },
+        organizer_auto_collapse_secs: config.organizer_auto_collapse_secs.min(120),
     };
     save_menubar_config(&normalized);
-    let mut guard = state
-        .menubar_cfg
-        .lock()
-        .map_err(|_| "MenuBar config lock poisoned".to_string())?;
-    *guard = normalized.clone();
+    state
+        .active_pet
+        .store(pet_to_code(&normalized.pet), Ordering::Relaxed);
+    {
+        let mut guard = state
+            .menubar_cfg
+            .lock()
+            .map_err(|_| "MenuBar config lock poisoned".to_string())?;
+        *guard = normalized.clone();
+    }
+    menubar_hide::apply_organizer_state(
+        &app,
+        normalized.organizer_enabled,
+        normalized.organizer_collapsed,
+    );
+    schedule_auto_collapse_if_needed(&app, &state, &normalized);
+    let _ = app.emit("macpulse-menubar-config", normalized.clone());
     Ok(normalized)
 }
 
 #[tauri::command]
-fn get_system_snapshot(state: State<'_, EngineState>) -> Result<SystemSnapshot, String> {
-    let mut eng = state
-        .engine
-        .lock()
-        .map_err(|_| "Engine lock poisoned".to_string())?;
-    Ok(eng.system_snapshot())
+fn toggle_menubar_organizer_cmd(app: AppHandle) -> Result<MenuBarConfig, String> {
+    toggle_organizer_collapsed(&app)
 }
 
 #[tauri::command]
-fn get_process_snapshot(
+async fn get_system_snapshot(state: State<'_, EngineState>) -> Result<SystemSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    let cpu_x10 = Arc::clone(&state.cpu_x10);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut eng = engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())?;
+        let snap = eng.system_snapshot();
+        cpu_x10.store((snap.cpu.total_usage * 10.0) as u32, Ordering::Relaxed);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("System snapshot task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_process_snapshot(
     state: State<'_, EngineState>,
     sort: Option<String>,
     filter: Option<String>,
@@ -142,35 +265,47 @@ fn get_process_snapshot(
         Some("count") => ProcessSort::Count,
         _ => ProcessSort::Cpu,
     };
-    let mut eng = state
-        .engine
-        .lock()
-        .map_err(|_| "Engine lock poisoned".to_string())?;
-    Ok(eng.process_snapshot(sort_mode, filter.as_deref()))
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut eng = engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())?;
+        Ok(eng.process_snapshot(sort_mode, filter.as_deref()))
+    })
+    .await
+    .map_err(|e| format!("Process snapshot task failed: {e}"))?
 }
 
 #[tauri::command]
-fn get_listening_ports(
+async fn get_listening_ports(
     state: State<'_, EngineState>,
     filter: Option<String>,
 ) -> Result<Vec<PortEntry>, String> {
-    let mut eng = state
-        .engine
-        .lock()
-        .map_err(|_| "Engine lock poisoned".to_string())?;
-    eng.listening_ports(filter.as_deref())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut eng = engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())?;
+        eng.listening_ports(filter.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Listening ports task failed: {e}"))?
 }
 
 #[tauri::command]
-fn get_outbound_connections(
+async fn get_outbound_connections(
     state: State<'_, EngineState>,
     filter: Option<String>,
 ) -> Result<Vec<OutboundConn>, String> {
-    let mut eng = state
-        .engine
-        .lock()
-        .map_err(|_| "Engine lock poisoned".to_string())?;
-    eng.outbound_connections(filter.as_deref())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut eng = engine
+            .lock()
+            .map_err(|_| "Engine lock poisoned".to_string())?;
+        eng.outbound_connections(filter.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Outbound connections task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -708,14 +843,20 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let initial_cfg = load_menubar_config();
+    let initial_pet_code = pet_to_code(&initial_cfg.pet);
     tauri::Builder::default()
         .manage(EngineState {
-            engine: Mutex::new(MacPulseEngine::new()),
-            menubar_cfg: Mutex::new(load_menubar_config()),
+            engine: Arc::new(Mutex::new(MacPulseEngine::new())),
+            menubar_cfg: Arc::new(Mutex::new(initial_cfg)),
+            active_pet: Arc::new(AtomicU8::new(initial_pet_code)),
+            cpu_x10: Arc::new(AtomicU32::new(80)),
+            auto_collapse_gen: Arc::new(AtomicU64::new(0)),
         })
         .invoke_handler(tauri::generate_handler![
             get_menubar_config_cmd,
             set_menubar_config_cmd,
+            toggle_menubar_organizer_cmd,
             get_system_snapshot,
             get_process_snapshot,
             get_listening_ports,
@@ -796,6 +937,13 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let toggle_organizer_item = MenuItem::with_id(
+                app,
+                "toggle_organizer",
+                "📂 展开/收起隐藏的状态栏图标",
+                true,
+                None::<&str>,
+            )?;
             let sep2 = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 MacPulse", true, None::<&str>)?;
             let menu = Menu::with_items(
@@ -803,6 +951,7 @@ pub fn run() {
                 &[
                     &show_item,
                     &status_disk_item,
+                    &toggle_organizer_item,
                     &awake_item,
                     &sep1,
                     &pet_cat,
@@ -815,7 +964,7 @@ pub fn run() {
                 ],
             )?;
 
-            // Pre-decode all Retina 44x44 monochrome template sprite frames once (zero per-frame PNG decoding!).
+            // Pre-decode all 10 smooth Retina 44x44 monochrome template frames per pet ONCE!
             let pulse_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?.to_owned();
             let cat_frames: Vec<Image<'static>> = vec![
                 Image::from_bytes(include_bytes!("../icons/pets/cat_0.png"))?.to_owned(),
@@ -823,27 +972,44 @@ pub fn run() {
                 Image::from_bytes(include_bytes!("../icons/pets/cat_2.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/cat_3.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/cat_4.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/cat_5.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/cat_6.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/cat_7.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/cat_8.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/cat_9.png"))?.to_owned(),
             ];
             let dog_frames: Vec<Image<'static>> = vec![
                 Image::from_bytes(include_bytes!("../icons/pets/dog_0.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/dog_1.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/dog_2.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/dog_3.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_4.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_5.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_6.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_7.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_8.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/dog_9.png"))?.to_owned(),
             ];
             let rabbit_frames: Vec<Image<'static>> = vec![
                 Image::from_bytes(include_bytes!("../icons/pets/rabbit_0.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/rabbit_1.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/rabbit_2.png"))?.to_owned(),
                 Image::from_bytes(include_bytes!("../icons/pets/rabbit_3.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_4.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_5.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_6.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_7.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_8.png"))?.to_owned(),
+                Image::from_bytes(include_bytes!("../icons/pets/rabbit_9.png"))?.to_owned(),
             ];
 
-            let initial_pet = app
+            let boot_cfg = app
                 .state::<EngineState>()
                 .menubar_cfg
                 .lock()
-                .map(|c| c.pet.clone())
-                .unwrap_or_else(|_| "cat".to_string());
-            let initial_icon = match initial_pet.as_str() {
+                .map(|c| c.clone())
+                .unwrap_or_default();
+            let initial_icon = match boot_cfg.pet.as_str() {
                 "dog" => dog_frames[0].clone(),
                 "rabbit" => rabbit_frames[0].clone(),
                 "pulse" => pulse_icon.clone(),
@@ -853,11 +1019,14 @@ pub fn run() {
             let _tray = TrayIconBuilder::with_id("macpulse-tray")
                 .icon_templated(initial_icon)
                 .title(" MacPulse")
-                .tooltip("MacPulse — 奔跑速度反映 CPU 负载 · 右键切换萌宠与磁盘状态")
+                .tooltip("MacPulse — 奔跑速度反映 CPU 负载 · 右键切换萌宠、磁盘状态与图标收纳")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
+                    "toggle_organizer" => {
+                        let _ = toggle_organizer_collapsed(app);
+                    }
                     "toggle_awake" => {
                         let state = app.state::<EngineState>();
                         if let Ok(mut eng) = state.engine.lock() {
@@ -867,6 +1036,7 @@ pub fn run() {
                     "pet_cat" | "pet_dog" | "pet_rabbit" | "pet_pulse" => {
                         let pet_id = event.id.as_ref().trim_start_matches("pet_").to_string();
                         let state = app.state::<EngineState>();
+                        state.active_pet.store(pet_to_code(&pet_id), Ordering::Relaxed);
                         if let Ok(mut cfg) = state.menubar_cfg.lock() {
                             cfg.pet = pet_id;
                             save_menubar_config(&cfg);
@@ -902,77 +1072,126 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Dynamic RunCat-style pet animator + 3s vitals & disk health updater.
-            // Vitals sampling stays strictly at 3s intervals; icon frame interval adapts to live CPU load!
-            let handle = app.handle().clone();
-            let disk_menu_item = status_disk_item.clone();
+            // Second compact tray button: Menu Bar Organizer Toggle (`‹` / `›`) right next to the separator!
+            let _org_tray = TrayIconBuilder::with_id("macpulse-organizer")
+                .title(if boot_cfg.organizer_collapsed { "‹" } else { "›" })
+                .tooltip("MacPulse 状态栏收纳：点击展开/隐藏左侧图标 · 按住 ⌘ 拖动图标到 │ 左侧")
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let _ = toggle_organizer_collapsed(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // Initialize the native AppKit `NSStatusItem` collapsible separator (`│` / 10,000px curtain)
+            menubar_hide::apply_organizer_state(
+                app.handle(),
+                boot_cfg.organizer_enabled,
+                boot_cfg.organizer_collapsed,
+            );
+
+            // THREAD 1 (LOCK-FREE PURE ANIMATOR): ZERO mutex locks, ZERO subprocesses!
+            // Reads live `cpu_x10` & `active_pet` atomically and swaps pre-decoded 10-frame Retina icons smoothly.
+            let anim_handle = app.handle().clone();
+            let anim_pet = Arc::clone(&app.state::<EngineState>().active_pet);
+            let anim_cpu = Arc::clone(&app.state::<EngineState>().cpu_x10);
             std::thread::spawn(move || {
                 let mut frame_idx: usize = 0;
-                let mut last_vitals_at = Instant::now() - Duration::from_secs(10);
-                let mut last_lid_at = Instant::now() - Duration::from_secs(30);
-                let mut last_pet = String::new();
-                let mut last_title = String::new();
+                let mut last_pet_code: u8 = 255;
 
-                let mut cpu_pct: f32 = 5.0;
-                let mut mem_pct: f32 = 40.0;
-                let mut disk_free_bytes: u64 = 0;
-                let mut disk_used_pct: f32 = 0.0;
-                let mut batt_pct: Option<u8> = None;
-                let mut awake = false;
+                loop {
+                    let pet_code = anim_pet.load(Ordering::Relaxed);
+                    let cpu_pct = anim_cpu.load(Ordering::Relaxed) as f32 / 10.0;
+
+                    if let Some(tray) = anim_handle.tray_by_id("macpulse-tray") {
+                        let frames: Option<&[Image<'static>]> = match pet_code {
+                            0 => Some(&cat_frames),
+                            1 => Some(&dog_frames),
+                            2 => Some(&rabbit_frames),
+                            _ => None,
+                        };
+                        if let Some(fset) = frames {
+                            let icon = fset[frame_idx % fset.len()].clone();
+                            let _ = tray.set_icon_templated(Some(icon));
+                            frame_idx = frame_idx.wrapping_add(1);
+                            last_pet_code = pet_code;
+                        } else if last_pet_code != 3 {
+                            let _ = tray.set_icon_templated(Some(pulse_icon.clone()));
+                            last_pet_code = 3;
+                        }
+                    }
+
+                    // Smooth continuous frame pacing (10 frames/cycle -> ~9 to 35 fps!)
+                    let delay_ms = if pet_code == 3 {
+                        400
+                    } else if cpu_pct >= 85.0 {
+                        28
+                    } else if cpu_pct >= 60.0 {
+                        40
+                    } else if cpu_pct >= 30.0 {
+                        58
+                    } else if cpu_pct >= 10.0 {
+                        82
+                    } else {
+                        115
+                    };
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            });
+
+            // THREAD 2 (VITALS & DISK HEALTH SAMPLER): Runs cleanly every 3s without ever blocking animation!
+            let vitals_handle = app.handle().clone();
+            let vitals_engine = Arc::clone(&app.state::<EngineState>().engine);
+            let vitals_cfg = Arc::clone(&app.state::<EngineState>().menubar_cfg);
+            let vitals_cpu = Arc::clone(&app.state::<EngineState>().cpu_x10);
+            let disk_menu_item = status_disk_item.clone();
+            std::thread::spawn(move || {
+                let mut last_lid_at = Instant::now() - Duration::from_secs(30);
+                let mut last_title = String::new();
                 let mut lid_disabled = is_lid_sleep_disabled();
 
                 loop {
-                    let cfg = {
-                        let state = handle.state::<EngineState>();
-                        state
-                            .menubar_cfg
-                            .lock()
-                            .map(|c| c.clone())
-                            .unwrap_or_default()
-                    };
-
                     if last_lid_at.elapsed() >= Duration::from_secs(15) {
                         lid_disabled = is_lid_sleep_disabled();
                         last_lid_at = Instant::now();
                     }
 
-                    let vitals_due = last_vitals_at.elapsed() >= Duration::from_secs(3);
-                    if vitals_due {
-                        let state = handle.state::<EngineState>();
-                        if let Ok(mut eng) = state.engine.lock() {
-                            let v = eng.tray_vitals_extended();
-                            cpu_pct = v.0;
-                            mem_pct = v.1;
-                            disk_free_bytes = v.2;
-                            disk_used_pct = v.3;
-                            batt_pct = v.4;
-                            awake = v.5;
-                        }
-                        last_vitals_at = Instant::now();
-
-                        // Update disk health line inside tray right-click menu
-                        let free_gb = disk_free_bytes as f64 / 1_000_000_000.0;
-                        let health_label = if disk_used_pct >= 90.0 {
-                            "🔴 空间告急"
-                        } else if disk_used_pct >= 80.0 {
-                            "🟡 偏紧张"
-                        } else {
-                            "🟢 健康"
+                    let (cpu_pct, mem_pct, disk_free_bytes, disk_used_pct, batt_pct, awake) =
+                        match vitals_engine.lock() {
+                            Ok(mut eng) => eng.tray_vitals_extended(),
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_secs(3));
+                                continue;
+                            }
                         };
-                        let _ = disk_menu_item.set_text(format!(
-                            "💾 磁盘剩余 {:.1} GB（已用 {:.0}% · {health_label}）",
-                            free_gb, disk_used_pct
-                        ));
-                    }
+                    vitals_cpu.store((cpu_pct * 10.0) as u32, Ordering::Relaxed);
 
-                    if let Some(tray) = handle.tray_by_id("macpulse-tray") {
-                        // Build crisp status text according to MenuBarConfig
+                    let free_gb = disk_free_bytes as f64 / 1_000_000_000.0;
+                    let health_label = if disk_used_pct >= 90.0 {
+                        "🔴 空间告急"
+                    } else if disk_used_pct >= 80.0 {
+                        "🟡 偏紧张"
+                    } else {
+                        "🟢 健康"
+                    };
+                    let _ = disk_menu_item.set_text(format!(
+                        "💾 磁盘剩余 {:.1} GB（已用 {:.0}% · {health_label}）",
+                        free_gb, disk_used_pct
+                    ));
+
+                    let cfg = vitals_cfg.lock().map(|c| c.clone()).unwrap_or_default();
+                    if let Some(tray) = vitals_handle.tray_by_id("macpulse-tray") {
                         let mut parts: Vec<String> = Vec::new();
                         if cfg.show_cpu_mem {
                             parts.push(format!("{:.0}%·{:.0}%", cpu_pct, mem_pct));
                         }
                         if cfg.show_disk_health && disk_free_bytes > 0 {
-                            let free_gb = disk_free_bytes as f64 / 1_000_000_000.0;
                             let dot = if disk_used_pct >= 90.0 {
                                 "🔴"
                             } else if disk_used_pct >= 80.0 {
@@ -997,48 +1216,13 @@ pub fn run() {
                         } else if awake {
                             title.push_str(" ☕");
                         }
-
                         if title != last_title {
                             let _ = tray.set_title(Some(&title));
                             last_title = title;
                         }
-
-                        // Animate pet icon smoothly according to live CPU usage!
-                        let frames: Option<&[Image<'static>]> = match cfg.pet.as_str() {
-                            "cat" => Some(&cat_frames),
-                            "dog" => Some(&dog_frames),
-                            "rabbit" => Some(&rabbit_frames),
-                            _ => None,
-                        };
-
-                        if let Some(fset) = frames {
-                            let icon = fset[frame_idx % fset.len()].clone();
-                            let _ = tray.set_icon(Some(icon));
-                            let _ = tray.set_icon_as_template(true);
-                            frame_idx = frame_idx.wrapping_add(1);
-                            last_pet = cfg.pet.clone();
-                        } else if last_pet != "pulse" {
-                            let _ = tray.set_icon(Some(pulse_icon.clone()));
-                            let _ = tray.set_icon_as_template(true);
-                            last_pet = "pulse".to_string();
-                        }
                     }
 
-                    // Frame delay driven by live CPU load (higher CPU => faster running animal!)
-                    let delay_ms = if cfg.pet == "pulse" {
-                        500
-                    } else if cpu_pct >= 85.0 {
-                        60
-                    } else if cpu_pct >= 65.0 {
-                        95
-                    } else if cpu_pct >= 40.0 {
-                        145
-                    } else if cpu_pct >= 15.0 {
-                        230
-                    } else {
-                        380
-                    };
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    std::thread::sleep(Duration::from_secs(3));
                 }
             });
 

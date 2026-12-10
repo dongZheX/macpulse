@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Check, HardDrive, Battery, Cpu } from "lucide-react";
+import { Check, HardDrive, Battery, Cpu, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { MenuBarConfig, MenuBarPet, SystemSnapshot } from "../types";
 
 interface MenuBarPickerProps {
@@ -23,6 +23,9 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
     show_cpu_mem: true,
     show_disk_health: true,
     show_battery: false,
+    organizer_enabled: true,
+    organizer_collapsed: false,
+    organizer_auto_collapse_secs: 10,
   });
   const ref = useRef<HTMLDivElement>(null);
 
@@ -98,7 +101,7 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
       {open && (
         <div
           style={{ backgroundColor: "var(--mp-popover)" }}
-          className="absolute right-0 mt-2 w-72 rounded-xl border border-white/[0.14] shadow-2xl p-3 z-50 space-y-3"
+          className="absolute right-0 mt-2 w-80 rounded-xl border border-white/[0.14] shadow-2xl p-3 z-50 space-y-3"
         >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-white">顶部菜单栏萌宠与状态</span>
@@ -221,9 +224,93 @@ export const MenuBarPicker: React.FC<MenuBarPickerProps> = ({ systemSnap, onToas
               </span>
             </button>
 
-            <div className="text-[10px] text-slate-500 pt-1 leading-relaxed">
-              磁盘灯说明：🟢 &lt;80% 健康 · 🟡 80–89% 偏紧 · 🔴 ≥90% 告急；也可直接右键点击顶部菜单栏图标随时切换。
+            <div className="text-[10px] text-slate-500 pt-0.5 leading-relaxed">
+              磁盘灯：🟢 &lt;80% 健康 · 🟡 80–89% 偏紧 · 🔴 ≥90% 告急
             </div>
+          </div>
+
+          {/* Zero-Permission Menu Bar Icon Organizer (Hidden Bar Style) */}
+          <div className="space-y-2 pt-2 border-t border-white/[0.08]">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-white flex items-center gap-1.5">
+                {cfg.organizer_collapsed ? (
+                  <PanelRightOpen className="w-3.5 h-3.5 text-cyan-400" />
+                ) : (
+                  <PanelRightClose className="w-3.5 h-3.5 text-cyan-400" />
+                )}
+                顶部图标收纳（免权限折叠）
+              </span>
+              <button
+                onClick={() =>
+                  updateConfig(
+                    {
+                      ...cfg,
+                      organizer_enabled: !cfg.organizer_enabled,
+                      organizer_collapsed: false,
+                    },
+                    !cfg.organizer_enabled ? "已开启顶部状态栏图标收纳" : "已关闭顶部状态栏图标收纳"
+                  )
+                }
+                className={`text-[10px] font-mono px-2 py-0.5 rounded border cursor-pointer transition ${
+                  cfg.organizer_enabled
+                    ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/35"
+                    : "bg-white/[0.05] text-slate-400 border-white/[0.08]"
+                }`}
+              >
+                {cfg.organizer_enabled ? "已开启" : "已关闭"}
+              </button>
+            </div>
+
+            {cfg.organizer_enabled && (
+              <>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={async () => {
+                      try {
+                        const updated = await invoke<MenuBarConfig>("toggle_menubar_organizer_cmd");
+                        setCfg(updated);
+                      } catch (err) {
+                        onToast(String(err));
+                      }
+                    }}
+                    className="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-medium bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 transition cursor-pointer"
+                  >
+                    {cfg.organizer_collapsed ? "‹ 立即展开隐藏图标" : "› 一键收起左侧图标"}
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">展开后自动收起</span>
+                  <div className="flex items-center rounded-md bg-white/[0.04] border border-white/[0.08] p-0.5 font-mono text-[10px]">
+                    {[
+                      { label: "关", secs: 0 },
+                      { label: "5s", secs: 5 },
+                      { label: "10s", secs: 10 },
+                      { label: "15s", secs: 15 },
+                    ].map((opt) => (
+                      <button
+                        key={opt.secs}
+                        onClick={() =>
+                          updateConfig({ ...cfg, organizer_auto_collapse_secs: opt.secs })
+                        }
+                        className={`px-1.5 py-0.5 rounded cursor-pointer ${
+                          cfg.organizer_auto_collapse_secs === opt.secs
+                            ? "bg-cyan-500/25 text-cyan-200 font-semibold"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="text-[10px] text-slate-400 bg-white/[0.03] border border-white/[0.06] rounded-lg px-2.5 py-1.5 leading-relaxed">
+                  用法：按住 <kbd className="px-1 rounded bg-white/[0.08] text-slate-200">⌘</kbd> 将想藏起来的图标拖到顶部{" "}
+                  <code className="text-cyan-300">│</code> 分隔符左侧，点击 <code className="text-cyan-300">›</code> 瞬间隐藏（零录屏/辅助功能权限）。
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
