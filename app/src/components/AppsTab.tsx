@@ -16,6 +16,7 @@ import {
   Search,
   ShieldAlert,
   Skull,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import {
@@ -82,9 +83,14 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   // Startup Items / LaunchAgents state
   const [startup, setStartup] = useState<StartupScanResult | null>(null);
   const [loadingStartup, setLoadingStartup] = useState(false);
-  const [startupFilter, setStartupFilter] = useState<"all" | "orphan" | "running" | "user">("all");
+  const [startupFilter, setStartupFilter] = useState<
+    "all" | "apps" | "daemons" | "orphan" | "running"
+  >("all");
   const [startupSearch, setStartupSearch] = useState("");
   const [busyStartupId, setBusyStartupId] = useState<string | null>(null);
+  const [editingStartupId, setEditingStartupId] = useState<string | null>(null);
+  const [editRunAtLoad, setEditRunAtLoad] = useState(false);
+  const [editKeepAlive, setEditKeepAlive] = useState(false);
 
   const loadStartup = useCallback(async () => {
     setLoadingStartup(true);
@@ -101,12 +107,45 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const handleToggleStartup = async (item: StartupItem) => {
     setBusyStartupId(item.id);
     try {
-      const nextEnable = item.disabled || !item.loaded;
-      await invoke("set_user_startup_enabled_cmd", {
+      if (item.scope === "login_item") {
+        await invoke("remove_login_item_cmd", { appName: item.name });
+        onToast(`已从 macOS 登录项移除 ${item.name}`);
+      } else {
+        const nextEnable = item.disabled || !item.loaded;
+        await invoke("set_user_startup_enabled_cmd", {
+          plistPath: item.plist_path,
+          enable: nextEnable,
+        });
+        onToast(`${nextEnable ? "已启用" : "已禁用"}自启项 ${item.name}`);
+      }
+      await loadStartup();
+    } catch (err) {
+      onToast(String(err));
+    } finally {
+      setBusyStartupId(null);
+    }
+  };
+
+  const handleOpenStartupEdit = (item: StartupItem) => {
+    if (editingStartupId === item.id) {
+      setEditingStartupId(null);
+      return;
+    }
+    setEditingStartupId(item.id);
+    setEditRunAtLoad(item.run_at_load);
+    setEditKeepAlive(item.keep_alive);
+  };
+
+  const handleSaveStartupOptions = async (item: StartupItem) => {
+    setBusyStartupId(item.id);
+    try {
+      await invoke("update_startup_options_cmd", {
         plistPath: item.plist_path,
-        enable: nextEnable,
+        runAtLoad: editRunAtLoad,
+        keepAlive: editKeepAlive,
       });
-      onToast(`${nextEnable ? "已启用" : "已禁用"}自启项 ${item.name}`);
+      onToast(`已更新 ${item.name} 配置（开机启动=${editRunAtLoad ? "开" : "关"} · 崩溃保活=${editKeepAlive ? "开" : "关"}）`);
+      setEditingStartupId(null);
       await loadStartup();
     } catch (err) {
       onToast(String(err));
@@ -118,8 +157,13 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
   const handleTrashStartup = async (item: StartupItem) => {
     setBusyStartupId(item.id);
     try {
-      await invoke("trash_user_startup_item_cmd", { plistPath: item.plist_path });
-      onToast(`已卸载并将自启项 ${item.name} 移入废纸篓`);
+      if (item.scope === "login_item") {
+        await invoke("remove_login_item_cmd", { appName: item.name });
+        onToast(`已从登录项移除 ${item.name}`);
+      } else {
+        await invoke("trash_user_startup_item_cmd", { plistPath: item.plist_path });
+        onToast(`已卸载并将自启项 ${item.name} 移入废纸篓`);
+      }
       await loadStartup();
     } catch (err) {
       onToast(String(err));
@@ -132,9 +176,20 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
     const list = startup?.items ?? [];
     const q = startupSearch.trim().toLowerCase();
     return list.filter((i) => {
+      if (
+        startupFilter === "apps" &&
+        i.kind !== "login_app" &&
+        i.kind !== "app_helper"
+      )
+        return false;
+      if (
+        startupFilter === "daemons" &&
+        i.kind !== "system_daemon" &&
+        i.kind !== "dev_service"
+      )
+        return false;
       if (startupFilter === "orphan" && !i.is_orphan) return false;
       if (startupFilter === "running" && i.pid === null) return false;
-      if (startupFilter === "user" && !i.can_manage) return false;
       if (
         q &&
         !i.name.toLowerCase().includes(q) &&
@@ -969,13 +1024,14 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                   className="w-44 pl-6 pr-2 py-1 text-[11px] rounded-lg bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
                 />
               </div>
-              <div className="flex items-center gap-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1 text-[11px]">
                 {(
                   [
                     { id: "all", label: `全部 (${startup?.items.length ?? 0})` },
-                    { id: "orphan", label: `失效孤儿 (${startup?.orphan_count ?? 0})` },
+                    { id: "apps", label: `📱 应用自启 (${startup?.app_count ?? 0})` },
+                    { id: "daemons", label: `⚙️ 系统守护 (${startup?.daemon_count ?? 0})` },
+                    { id: "orphan", label: `👻 失效孤儿 (${startup?.orphan_count ?? 0})` },
                     { id: "running", label: `运行中 (${startup?.running_count ?? 0})` },
-                    { id: "user", label: "用户级 (可直接控制)" },
                   ] as const
                 ).map((f) => (
                   <button
@@ -1004,17 +1060,17 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
           </div>
 
           <div className="flex-1 min-h-0 rounded-xl border border-white/[0.07] bg-white/[0.02] overflow-hidden flex flex-col">
-            <div className="grid grid-cols-[1fr_92px_94px_124px] px-4 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
+            <div className="grid grid-cols-[1fr_108px_92px_148px] px-4 py-2 text-[11px] font-medium text-slate-500 border-b border-white/[0.06] bg-white/[0.02]">
               <span>自启项 / 后台守护程序</span>
-              <span>层级</span>
+              <span>分类</span>
               <span>状态</span>
-              <span className="text-right">操作</span>
+              <span className="text-right">修改与操作</span>
             </div>
 
             {loadingStartup && !startup ? (
               <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
                 <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
-                <span>扫描 LaunchAgents 与 LaunchDaemons...</span>
+                <span>扫描登录应用、LaunchAgents 与 LaunchDaemons...</span>
               </div>
             ) : visibleStartup.length === 0 ? (
               <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
@@ -1024,100 +1080,194 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
               <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
                 {visibleStartup.map((item) => {
                   const busy = busyStartupId === item.id;
-                  const scopeLabel =
-                    item.scope === "user_agent"
-                      ? "用户 Agent"
-                      : item.scope === "system_agent"
-                        ? "系统 Agent"
-                        : "系统 Daemon";
+                  const isEditing = editingStartupId === item.id;
+                  const kindBadge =
+                    item.kind === "login_app"
+                      ? {
+                          label: "📱 登录应用",
+                          cls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+                        }
+                      : item.kind === "app_helper"
+                        ? {
+                            label: "🧩 应用助手",
+                            cls: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+                          }
+                        : item.kind === "dev_service"
+                          ? {
+                              label: "🛠️ 开发服务",
+                              cls: "bg-violet-500/15 text-violet-300 border-violet-500/30",
+                            }
+                          : {
+                              label: "⚙️ 系统守护",
+                              cls: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+                            };
                   return (
-                    <div
-                      key={item.id}
-                      className="grid grid-cols-[1fr_92px_94px_124px] items-center px-4 py-2.5 text-xs hover:bg-white/[0.035] transition"
-                    >
-                      <div className="min-w-0 pr-3">
-                        <div className="font-medium text-slate-100 truncate flex items-center gap-2">
-                          <span className="truncate">{item.name}</span>
-                          {item.keep_alive && (
-                            <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
-                              KeepAlive
+                    <div key={item.id}>
+                      <div className="grid grid-cols-[1fr_108px_92px_148px] items-center px-4 py-2.5 text-xs hover:bg-white/[0.035] transition">
+                        <div className="min-w-0 pr-3">
+                          <div className="font-medium text-slate-100 truncate flex items-center gap-1.5">
+                            <span className="truncate">{item.name}</span>
+                            {item.run_at_load && item.scope !== "login_item" && (
+                              <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-cyan-500/10 text-cyan-300/80 shrink-0">
+                                开机启
+                              </span>
+                            )}
+                            {item.keep_alive && (
+                              <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-white/[0.06] text-slate-400 shrink-0">
+                                常驻保活
+                              </span>
+                            )}
+                            {item.requires_admin && (
+                              <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-amber-500/10 text-amber-300/80 shrink-0">
+                                需密码
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 truncate">
+                            {item.program ?? item.plist_path}
+                          </div>
+                        </div>
+
+                        <div>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap ${kindBadge.cls}`}
+                          >
+                            {kindBadge.label}
+                          </span>
+                        </div>
+
+                        <div>
+                          {item.is_orphan ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-300 border-rose-500/30 font-mono">
+                              失效孤儿
+                            </span>
+                          ) : item.pid !== null ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-mono">
+                              运行 #{item.pid}
+                            </span>
+                          ) : item.disabled ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border bg-slate-500/15 text-slate-500 border-slate-500/25 font-mono">
+                              已禁用
+                            </span>
+                          ) : item.loaded ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border bg-emerald-500/10 text-emerald-300/90 border-emerald-500/25 font-mono">
+                              已启用
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded border bg-white/[0.04] text-slate-400 border-white/[0.08] font-mono">
+                              待机
                             </span>
                           )}
                         </div>
-                        <div className="text-[10px] font-mono text-slate-500 truncate">
-                          {item.program ?? item.plist_path}
+
+                        <div className="flex items-center justify-end gap-1">
+                          {item.plist_path && (
+                            <button
+                              title="在 Finder 中定位"
+                              onClick={() => onRevealPath(item.plist_path)}
+                              className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {item.scope !== "login_item" && (
+                            <button
+                              title="修改启动属性 (RunAtLoad / KeepAlive)"
+                              disabled={busy}
+                              onClick={() => handleOpenStartupEdit(item)}
+                              className={`p-1 rounded transition cursor-pointer ${
+                                isEditing
+                                  ? "bg-cyan-500/25 text-cyan-200"
+                                  : "hover:bg-white/[0.08] text-slate-400 hover:text-cyan-300"
+                              }`}
+                            >
+                              <SlidersHorizontal className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            title={
+                              item.scope === "login_item"
+                                ? "从登录项移除"
+                                : item.disabled || !item.loaded
+                                  ? `启用${item.requires_admin ? "（需管理员密码）" : ""}`
+                                  : `禁用${item.requires_admin ? "（需管理员密码）" : ""}`
+                            }
+                            disabled={busy}
+                            onClick={() => handleToggleStartup(item)}
+                            className={`p-1 rounded transition cursor-pointer ${
+                              item.scope === "login_item"
+                                ? "hover:bg-amber-500/20 text-emerald-400 hover:text-amber-300"
+                                : item.disabled || !item.loaded
+                                  ? "hover:bg-emerald-500/20 text-slate-400 hover:text-emerald-300"
+                                  : "hover:bg-amber-500/20 text-emerald-400 hover:text-amber-300"
+                            }`}
+                          >
+                            {busy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Power className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            title={
+                              item.scope === "login_item"
+                                ? "移除该登录自启项"
+                                : `卸载并将配置移入废纸篓${item.requires_admin ? "（需管理员密码）" : ""}`
+                            }
+                            disabled={busy}
+                            onClick={() => handleTrashStartup(item)}
+                            className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
 
-                      <div>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
-                            item.can_manage
-                              ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/25"
-                              : "bg-slate-500/15 text-slate-400 border-slate-500/25"
-                          }`}
-                        >
-                          {scopeLabel}
-                        </span>
-                      </div>
+                      {/* Inline Startup Property Editor */}
+                      {isEditing && (
+                        <div className="px-4 py-3 bg-black/25 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-3 text-[11px]">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="text-slate-300">{item.description}</div>
+                            <div className="text-[10px] font-mono text-slate-500 truncate">
+                              Plist: {item.plist_path}
+                            </div>
+                          </div>
 
-                      <div>
-                        {item.is_orphan ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-300 border-rose-500/30 font-mono">
-                            失效孤儿
-                          </span>
-                        ) : item.pid !== null ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-mono">
-                            运行 #{item.pid}
-                          </span>
-                        ) : item.disabled ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-slate-500/15 text-slate-500 border-slate-500/25 font-mono">
-                            已禁用
-                          </span>
-                        ) : item.loaded ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-amber-500/15 text-amber-300 border-amber-500/30 font-mono">
-                            已加载
-                          </span>
-                        ) : (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-white/[0.04] text-slate-400 border-white/[0.08] font-mono">
-                            待机
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          title="在 Finder 中定位 plist"
-                          onClick={() => onRevealPath(item.plist_path)}
-                          className="p-1 rounded hover:bg-white/[0.08] text-slate-400 hover:text-slate-200 cursor-pointer"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                        </button>
-                        {item.can_manage && (
-                          <>
+                          <div className="flex flex-wrap items-center gap-3 shrink-0">
+                            <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editRunAtLoad}
+                                onChange={(e) => setEditRunAtLoad(e.target.checked)}
+                                className="accent-cyan-400 cursor-pointer"
+                              />
+                              开机自动运行 (RunAtLoad)
+                            </label>
+                            <label className="flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editKeepAlive}
+                                onChange={(e) => setEditKeepAlive(e.target.checked)}
+                                className="accent-cyan-400 cursor-pointer"
+                              />
+                              崩溃自动重启 (KeepAlive)
+                            </label>
                             <button
-                              title={item.disabled || !item.loaded ? "启用此自启项" : "禁用此自启项"}
+                              onClick={() => handleSaveStartupOptions(item)}
                               disabled={busy}
-                              onClick={() => handleToggleStartup(item)}
-                              className={`p-1 rounded transition cursor-pointer ${
-                                item.disabled || !item.loaded
-                                  ? "hover:bg-emerald-500/20 text-slate-400 hover:text-emerald-300"
-                                  : "hover:bg-amber-500/20 text-emerald-400 hover:text-amber-300"
-                              }`}
+                              className="px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 font-medium transition cursor-pointer disabled:opacity-50"
                             >
-                              <Power className="w-3.5 h-3.5" />
+                              {busy ? "保存中..." : "保存修改"}
                             </button>
                             <button
-                              title="卸载并移入废纸篓"
-                              disabled={busy}
-                              onClick={() => handleTrashStartup(item)}
-                              className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                              onClick={() => setEditingStartupId(null)}
+                              className="px-2 py-1 rounded-lg text-slate-400 hover:text-slate-200 cursor-pointer"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              取消
                             </button>
-                          </>
-                        )}
-                      </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })}

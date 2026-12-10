@@ -1,4 +1,4 @@
-use crate::disk::{dir_size_fast, home_dir};
+use crate::disk::{DeleteProgressEvent, dir_size_fast, home_dir};
 use crate::process::{extract_app_bundle, kill_pids};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -785,6 +785,144 @@ fn validate_uninstall_target(raw: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Uninstall paths with live per-item progress reporting.
+pub fn uninstall_paths_with_progress<F>(
+    paths: &[String],
+    quit_pids: &[u32],
+    force_quit: bool,
+    permanent: bool,
+    mut on_progress: F,
+) -> Vec<UninstallItemResult>
+where
+    F: FnMut(DeleteProgressEvent),
+{
+    if !quit_pids.is_empty() {
+        let _ = kill_pids(quit_pids, force_quit);
+        std::thread::sleep(Duration::from_millis(450));
+    }
+
+    let total = paths.len();
+    let mut reclaimed_total = 0u64;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(total);
+    let action_label = if permanent {
+        "正在彻底卸载并删除"
+    } else {
+        "正在卸载并移入废纸篓"
+    };
+
+    for (idx, raw) in paths.iter().enumerate() {
+        let item_name = Path::new(raw)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
+
+        on_progress(DeleteProgressEvent {
+            label: action_label.to_string(),
+            current: idx + 1,
+            total,
+            current_name: item_name,
+            current_path: raw.clone(),
+            reclaimed_bytes: reclaimed_total,
+            succeeded,
+            failed,
+            done: false,
+        });
+
+        let res_item = match validate_uninstall_target(raw) {
+            Err(e) => UninstallItemResult {
+                path: raw.clone(),
+                reclaimed_bytes: 0,
+                success: false,
+                error: Some(e),
+            },
+            Ok(canonical) => {
+                let is_symlink = fs::symlink_metadata(&canonical)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let (sz, _) = if is_symlink {
+                    (0, 1)
+                } else {
+                    dir_size_fast(&canonical)
+                };
+
+                if permanent {
+                    let res = if !is_symlink && canonical.is_dir() {
+                        fs::remove_dir_all(&canonical)
+                    } else {
+                        fs::remove_file(&canonical)
+                    };
+                    match res {
+                        Ok(()) => UninstallItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: sz,
+                            success: true,
+                            error: None,
+                        },
+                        Err(e) => UninstallItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: 0,
+                            success: false,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                } else {
+                    match Command::new("/usr/bin/trash").arg(&canonical).output() {
+                        Ok(out) if out.status.success() => UninstallItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: sz,
+                            success: true,
+                            error: None,
+                        },
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            UninstallItemResult {
+                                path: raw.clone(),
+                                reclaimed_bytes: 0,
+                                success: false,
+                                error: Some(if stderr.is_empty() {
+                                    "需要管理员权限或应用正在运行中".to_string()
+                                } else {
+                                    stderr
+                                }),
+                            }
+                        }
+                        Err(e) => UninstallItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: 0,
+                            success: false,
+                            error: Some(format!("Failed to execute /usr/bin/trash: {e}")),
+                        },
+                    }
+                }
+            }
+        };
+
+        if res_item.success {
+            succeeded += 1;
+            reclaimed_total = reclaimed_total.saturating_add(res_item.reclaimed_bytes);
+        } else {
+            failed += 1;
+        }
+        results.push(res_item);
+    }
+
+    on_progress(DeleteProgressEvent {
+        label: "卸载完成".to_string(),
+        current: total,
+        total,
+        current_name: String::new(),
+        current_path: String::new(),
+        reclaimed_bytes: reclaimed_total,
+        succeeded,
+        failed,
+        done: true,
+    });
+
+    results
+}
+
 /// Safely move an app bundle and/or its selected leftovers to macOS Trash,
 /// OR permanently delete them when `permanent` is true (strictly validated against `/System`).
 /// If `quit_pids` is non-empty, terminates running processes first (Geek Uninstaller style).
@@ -794,85 +932,7 @@ pub fn uninstall_paths_with_options(
     force_quit: bool,
     permanent: bool,
 ) -> Vec<UninstallItemResult> {
-    if !quit_pids.is_empty() {
-        let _ = kill_pids(quit_pids, force_quit);
-        std::thread::sleep(Duration::from_millis(450));
-    }
-
-    paths
-        .iter()
-        .map(|raw| {
-            let canonical = match validate_uninstall_target(raw) {
-                Ok(c) => c,
-                Err(e) => {
-                    return UninstallItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(e),
-                    };
-                }
-            };
-            let is_symlink = fs::symlink_metadata(&canonical)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false);
-            let (sz, _) = if is_symlink {
-                (0, 1)
-            } else {
-                dir_size_fast(&canonical)
-            };
-
-            if permanent {
-                let res = if !is_symlink && canonical.is_dir() {
-                    fs::remove_dir_all(&canonical)
-                } else {
-                    fs::remove_file(&canonical)
-                };
-                return match res {
-                    Ok(()) => UninstallItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: sz,
-                        success: true,
-                        error: None,
-                    },
-                    Err(e) => UninstallItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(e.to_string()),
-                    },
-                };
-            }
-
-            match Command::new("/usr/bin/trash").arg(&canonical).output() {
-                Ok(out) if out.status.success() => UninstallItemResult {
-                    path: raw.clone(),
-                    reclaimed_bytes: sz,
-                    success: true,
-                    error: None,
-                },
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    UninstallItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(if stderr.is_empty() {
-                            "需要管理员权限或应用正在运行中".to_string()
-                        } else {
-                            stderr
-                        }),
-                    }
-                }
-                Err(e) => UninstallItemResult {
-                    path: raw.clone(),
-                    reclaimed_bytes: 0,
-                    success: false,
-                    error: Some(format!("Failed to execute /usr/bin/trash: {e}")),
-                },
-            }
-        })
-        .collect()
+    uninstall_paths_with_progress(paths, quit_pids, force_quit, permanent, |_| {})
 }
 
 pub fn uninstall_paths_with_quit(

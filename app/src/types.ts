@@ -367,15 +367,27 @@ export interface DuplicateScanResult {
   elapsed_ms: number;
 }
 
-export type StartupScope = "user_agent" | "system_agent" | "system_daemon";
+export type StartupScope =
+  | "login_item"
+  | "user_agent"
+  | "system_agent"
+  | "system_daemon";
+
+export type StartupKind =
+  | "login_app"
+  | "app_helper"
+  | "dev_service"
+  | "system_daemon";
 
 export interface StartupItem {
   id: string;
   label: string;
   name: string;
+  app_name: string | null;
   plist_path: string;
   program: string | null;
   scope: StartupScope;
+  kind: StartupKind;
   run_at_load: boolean;
   keep_alive: boolean;
   disabled: boolean;
@@ -383,13 +395,38 @@ export interface StartupItem {
   pid: number | null;
   is_orphan: boolean;
   can_manage: boolean;
+  requires_admin: boolean;
+  description: string;
 }
 
 export interface StartupScanResult {
   items: StartupItem[];
+  app_count: number;
+  daemon_count: number;
   orphan_count: number;
   running_count: number;
   elapsed_ms: number;
+}
+
+export interface DeleteProgressEvent {
+  label: string;
+  current: number;
+  total: number;
+  current_name: string;
+  current_path: string;
+  reclaimed_bytes: number;
+  succeeded: number;
+  failed: number;
+  done: boolean;
+}
+
+export type MenuBarPet = "cat" | "dog" | "rabbit" | "pulse";
+
+export interface MenuBarConfig {
+  pet: MenuBarPet;
+  show_cpu_mem: boolean;
+  show_disk_health: boolean;
+  show_battery: boolean;
 }
 
 export interface SleepBlocker {

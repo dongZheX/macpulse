@@ -94,6 +94,19 @@ pub struct TrashItemResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteProgressEvent {
+    pub label: String,
+    pub current: usize,
+    pub total: usize,
+    pub current_name: String,
+    pub current_path: String,
+    pub reclaimed_bytes: u64,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LargeFileEntry {
     pub name: String,
     pub path: String,
@@ -1211,56 +1224,103 @@ fn is_safe_to_trash(target: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Safely move paths to macOS Trash using native `/usr/bin/trash`, reporting live per-item progress.
+pub fn trash_paths_with_progress<F>(paths: &[String], mut on_progress: F) -> Vec<TrashItemResult>
+where
+    F: FnMut(DeleteProgressEvent),
+{
+    let total = paths.len();
+    let mut reclaimed_total = 0u64;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(total);
+
+    for (idx, raw) in paths.iter().enumerate() {
+        let p = expand_tilde(raw);
+        let item_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
+
+        on_progress(DeleteProgressEvent {
+            label: "正在移入废纸篓".to_string(),
+            current: idx + 1,
+            total,
+            current_name: item_name.clone(),
+            current_path: raw.clone(),
+            reclaimed_bytes: reclaimed_total,
+            succeeded,
+            failed,
+            done: false,
+        });
+
+        let item_res = match is_safe_to_trash(&p) {
+            Err(e) => TrashItemResult {
+                path: raw.clone(),
+                reclaimed_bytes: 0,
+                success: false,
+                error: Some(e),
+            },
+            Ok(canonical) => {
+                let (size_before, _) = dir_size_fast(&canonical);
+                let output = Command::new("/usr/bin/trash").arg(&canonical).output();
+                match output {
+                    Ok(out) if out.status.success() => TrashItemResult {
+                        path: raw.clone(),
+                        reclaimed_bytes: size_before,
+                        success: true,
+                        error: None,
+                    },
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        TrashItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: 0,
+                            success: false,
+                            error: Some(if stderr.is_empty() {
+                                "trash command returned non-zero status".to_string()
+                            } else {
+                                stderr
+                            }),
+                        }
+                    }
+                    Err(e) => TrashItemResult {
+                        path: raw.clone(),
+                        reclaimed_bytes: 0,
+                        success: false,
+                        error: Some(format!("Failed to execute /usr/bin/trash: {e}")),
+                    },
+                }
+            }
+        };
+
+        if item_res.success {
+            succeeded += 1;
+            reclaimed_total = reclaimed_total.saturating_add(item_res.reclaimed_bytes);
+        } else {
+            failed += 1;
+        }
+        results.push(item_res);
+    }
+
+    on_progress(DeleteProgressEvent {
+        label: "移入废纸篓完成".to_string(),
+        current: total,
+        total,
+        current_name: String::new(),
+        current_path: String::new(),
+        reclaimed_bytes: reclaimed_total,
+        succeeded,
+        failed,
+        done: true,
+    });
+
+    results
+}
+
 /// Safely move paths to macOS Trash using native `/usr/bin/trash` (supports Finder Put Back).
 pub fn trash_paths(paths: &[String]) -> Vec<TrashItemResult> {
-    paths
-        .iter()
-        .map(|raw| {
-            let p = expand_tilde(raw);
-            let canonical = match is_safe_to_trash(&p) {
-                Ok(c) => c,
-                Err(e) => {
-                    return TrashItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(e),
-                    };
-                }
-            };
-
-            let (size_before, _) = dir_size_fast(&canonical);
-            let output = Command::new("/usr/bin/trash").arg(&canonical).output();
-
-            match output {
-                Ok(out) if out.status.success() => TrashItemResult {
-                    path: raw.clone(),
-                    reclaimed_bytes: size_before,
-                    success: true,
-                    error: None,
-                },
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    TrashItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(if stderr.is_empty() {
-                            "trash command returned non-zero status".to_string()
-                        } else {
-                            stderr
-                        }),
-                    }
-                }
-                Err(e) => TrashItemResult {
-                    path: raw.clone(),
-                    reclaimed_bytes: 0,
-                    success: false,
-                    error: Some(format!("Failed to execute /usr/bin/trash: {e}")),
-                },
-            }
-        })
-        .collect()
+    trash_paths_with_progress(paths, |_| {})
 }
 
 fn classify_file_kind(ext: &str) -> &'static str {
@@ -2019,65 +2079,111 @@ pub fn scan_fragmented_dirs(
     })
 }
 
-/// Permanently delete validated paths (strictly inside `$HOME` and never critical roots)
-/// to immediately free APFS disk space without leaving files in Trash.
-pub fn permanent_delete_paths(paths: &[String]) -> Vec<TrashItemResult> {
-    paths
-        .iter()
-        .map(|raw| {
-            let p = expand_tilde(raw);
-            let canonical = match is_safe_to_trash(&p) {
-                Ok(c) => c,
-                Err(e) => {
-                    return TrashItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(e),
-                    };
-                }
-            };
+/// Permanently delete validated paths with live per-item progress callbacks.
+pub fn permanent_delete_paths_with_progress<F>(
+    paths: &[String],
+    mut on_progress: F,
+) -> Vec<TrashItemResult>
+where
+    F: FnMut(DeleteProgressEvent),
+{
+    let total = paths.len();
+    let mut reclaimed_total = 0u64;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::with_capacity(total);
 
-            let lmeta = match fs::symlink_metadata(&canonical) {
-                Ok(m) => m,
-                Err(e) => {
-                    return TrashItemResult {
-                        path: raw.clone(),
-                        reclaimed_bytes: 0,
-                        success: false,
-                        error: Some(e.to_string()),
-                    };
-                }
-            };
-            let is_symlink = lmeta.file_type().is_symlink();
-            let (size_before, _) = if is_symlink {
-                (0, 1)
-            } else {
-                dir_size_fast(&canonical)
-            };
-            // Never call remove_dir_all on a symlink — unlink the symlink itself!
-            let res = if !is_symlink && lmeta.is_dir() {
-                fs::remove_dir_all(&canonical)
-            } else {
-                fs::remove_file(&canonical)
-            };
+    for (idx, raw) in paths.iter().enumerate() {
+        let p = expand_tilde(raw);
+        let item_name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
 
-            match res {
-                Ok(()) => TrashItemResult {
-                    path: raw.clone(),
-                    reclaimed_bytes: size_before,
-                    success: true,
-                    error: None,
-                },
+        on_progress(DeleteProgressEvent {
+            label: "正在彻底删除".to_string(),
+            current: idx + 1,
+            total,
+            current_name: item_name,
+            current_path: raw.clone(),
+            reclaimed_bytes: reclaimed_total,
+            succeeded,
+            failed,
+            done: false,
+        });
+
+        let item_res = match is_safe_to_trash(&p) {
+            Err(e) => TrashItemResult {
+                path: raw.clone(),
+                reclaimed_bytes: 0,
+                success: false,
+                error: Some(e),
+            },
+            Ok(canonical) => match fs::symlink_metadata(&canonical) {
                 Err(e) => TrashItemResult {
                     path: raw.clone(),
                     reclaimed_bytes: 0,
                     success: false,
                     error: Some(e.to_string()),
                 },
-            }
-        })
-        .collect()
+                Ok(lmeta) => {
+                    let is_symlink = lmeta.file_type().is_symlink();
+                    let (size_before, _) = if is_symlink {
+                        (0, 1)
+                    } else {
+                        dir_size_fast(&canonical)
+                    };
+                    let res = if !is_symlink && lmeta.is_dir() {
+                        fs::remove_dir_all(&canonical)
+                    } else {
+                        fs::remove_file(&canonical)
+                    };
+                    match res {
+                        Ok(()) => TrashItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: size_before,
+                            success: true,
+                            error: None,
+                        },
+                        Err(e) => TrashItemResult {
+                            path: raw.clone(),
+                            reclaimed_bytes: 0,
+                            success: false,
+                            error: Some(e.to_string()),
+                        },
+                    }
+                }
+            },
+        };
+
+        if item_res.success {
+            succeeded += 1;
+            reclaimed_total = reclaimed_total.saturating_add(item_res.reclaimed_bytes);
+        } else {
+            failed += 1;
+        }
+        results.push(item_res);
+    }
+
+    on_progress(DeleteProgressEvent {
+        label: "彻底删除完成".to_string(),
+        current: total,
+        total,
+        current_name: String::new(),
+        current_path: String::new(),
+        reclaimed_bytes: reclaimed_total,
+        succeeded,
+        failed,
+        done: true,
+    });
+
+    results
+}
+
+/// Permanently delete validated paths (strictly inside `$HOME` and never critical roots)
+/// to immediately free APFS disk space without leaving files in Trash.
+pub fn permanent_delete_paths(paths: &[String]) -> Vec<TrashItemResult> {
+    permanent_delete_paths_with_progress(paths, |_| {})
 }
 
 /// Measure current `~/.Trash` size in bytes.
@@ -2090,8 +2196,11 @@ pub fn trash_size_bytes() -> u64 {
     }
 }
 
-/// Empty the current user's macOS Trash (`~/.Trash/*`) and return reclaimed bytes.
-pub fn empty_user_trash() -> Result<u64, String> {
+/// Empty `~/.Trash/*` with live per-item progress callbacks.
+pub fn empty_user_trash_with_progress<F>(mut on_progress: F) -> Result<u64, String>
+where
+    F: FnMut(DeleteProgressEvent),
+{
     let trash_dir = home_dir().join(".Trash");
     if !trash_dir.exists() {
         return Ok(0);
@@ -2100,32 +2209,80 @@ pub fn empty_user_trash() -> Result<u64, String> {
     let rd = fs::read_dir(&trash_dir)
         .map_err(|e| format!("无法访问废纸篓（请确保已授完全磁盘访问权限）: {e}"))?;
 
+    let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+    let total = entries.len();
     let mut first_err: Option<String> = None;
-    for entry in rd.flatten() {
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut reclaimed_est = 0u64;
+
+    for (idx, entry) in entries.into_iter().enumerate() {
         let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        on_progress(DeleteProgressEvent {
+            label: "正在清空废纸篓".to_string(),
+            current: idx + 1,
+            total,
+            current_name: name,
+            current_path: p.to_string_lossy().into_owned(),
+            reclaimed_bytes: reclaimed_est,
+            succeeded,
+            failed,
+            done: false,
+        });
+
         let Ok(ft) = entry.file_type() else {
             continue;
+        };
+        let sz = if ft.is_symlink() {
+            0
+        } else {
+            dir_size_fast(&p).0
         };
         let res = if ft.is_symlink() || !ft.is_dir() {
             fs::remove_file(&p)
         } else {
             fs::remove_dir_all(&p)
         };
-        if let Err(e) = res
-            && first_err.is_none()
-        {
-            first_err = Some(format!("{}: {e}", p.display()));
+        match res {
+            Ok(()) => {
+                succeeded += 1;
+                reclaimed_est = reclaimed_est.saturating_add(sz);
+            }
+            Err(e) => {
+                failed += 1;
+                if first_err.is_none() {
+                    first_err = Some(format!("{}: {e}", p.display()));
+                }
+            }
         }
     }
 
     let after = dir_size_fast(&trash_dir).0;
     let reclaimed = before.saturating_sub(after);
+    on_progress(DeleteProgressEvent {
+        label: "废纸篓已清空".to_string(),
+        current: total,
+        total,
+        current_name: String::new(),
+        current_path: String::new(),
+        reclaimed_bytes: reclaimed,
+        succeeded,
+        failed,
+        done: true,
+    });
+
     if let Some(err) = first_err
         && reclaimed == 0
     {
         return Err(err);
     }
     Ok(reclaimed)
+}
+
+/// Empty the current user's macOS Trash (`~/.Trash/*`) and return reclaimed bytes.
+pub fn empty_user_trash() -> Result<u64, String> {
+    empty_user_trash_with_progress(|_| {})
 }
 
 /// Fast 128-bit dual-lane FNV-1a hash helper (zero extra crate dependencies).

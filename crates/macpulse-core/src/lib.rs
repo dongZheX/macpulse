@@ -112,6 +112,30 @@ impl MacPulseEngine {
         (self.sys.global_cpu_usage(), mem_pct, awake)
     }
 
+    /// Extended lightweight tray sample including cached APFS disk free/percent,
+    /// zero-subprocess memory pressure, and 30s-cached battery percent.
+    pub fn tray_vitals_extended(&mut self) -> (f32, f32, u64, f32, Option<u8>, bool) {
+        let (cpu_pct, mem_pct, awake) = self.tray_vitals();
+        if self
+            .last_disk_refresh
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        {
+            self.disks.refresh(true);
+            self.last_disk_refresh = Some(Instant::now());
+        }
+        let disk = collect_root_disk(&self.disks);
+        let batt = self.battery_cache.get();
+        let batt_pct = if batt.present { batt.percent } else { None };
+        (
+            cpu_pct,
+            mem_pct,
+            disk.available_bytes,
+            disk.used_percent,
+            batt_pct,
+            awake,
+        )
+    }
+
     /// Refresh CPU, memory, network, and root disk metrics and return a snapshot.
     pub fn system_snapshot(&mut self) -> SystemSnapshot {
         self.sys.refresh_cpu_usage();

@@ -6,6 +6,7 @@ import {
   Coffee,
   HardDrive,
   Layers,
+  Loader2,
   Lock,
   Network,
   Package,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import {
   AppGroup,
+  DeleteProgressEvent,
   KillResult,
   PortEntry,
   ProcessSnapshot,
@@ -23,6 +25,7 @@ import {
   SystemSnapshot,
   ToolboxState,
 } from "./types";
+import { formatBytes } from "./format";
 import { OverviewTab } from "./components/OverviewTab";
 import { ProcessesTab } from "./components/ProcessesTab";
 import { PortsTab } from "./components/PortsTab";
@@ -31,6 +34,7 @@ import { AppsTab } from "./components/AppsTab";
 import { ToolboxTab } from "./components/ToolboxTab";
 import { OnboardingView } from "./components/OnboardingView";
 import { ThemePicker } from "./components/ThemePicker";
+import { MenuBarPicker } from "./components/MenuBarPicker";
 import { ThemeId, applyTheme, loadSavedTheme } from "./themes";
 
 type TabId = "overview" | "processes" | "ports" | "disk" | "apps" | "toolbox";
@@ -104,6 +108,32 @@ export function App() {
   const [sleepGuard, setSleepGuard] = useState<SleepGuardStatus | null>(null);
   const [lidActive, setLidActive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [deleteProgress, setDeleteProgress] = useState<DeleteProgressEvent | null>(null);
+
+  // Global real-time deletion progress listener (covers Trash, Permanent Delete, Empty Trash, App Uninstall)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    listen<DeleteProgressEvent>("macpulse-delete-progress", (ev) => {
+      const p = ev.payload;
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+      setDeleteProgress(p);
+      if (p.done) {
+        hideTimer = setTimeout(() => setDeleteProgress(null), 1500);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+      if (hideTimer) clearTimeout(hideTimer);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -380,7 +410,7 @@ export function App() {
           className="drag-region h-11 flex items-center justify-end px-3"
         >
           <span className="pointer-events-none text-[10px] font-mono uppercase tracking-wider text-slate-500">
-            v0.2
+            v0.3
           </span>
         </div>
 
@@ -483,6 +513,7 @@ export function App() {
           </div>
 
           <div className="no-drag flex items-center gap-2">
+            <MenuBarPicker systemSnap={systemSnap} onToast={showToast} />
             <ThemePicker theme={theme} onChange={setTheme} />
 
             <button
@@ -569,6 +600,60 @@ export function App() {
               onKillPid={handleKillPid}
               onCopyText={handleCopyText}
             />
+          )}
+
+          {/* Global Real-Time Deletion Progress Floating Bar */}
+          {deleteProgress && deleteProgress.total > 0 && (
+            <div
+              style={{ backgroundColor: "var(--mp-popover)" }}
+              className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[420px] max-w-[90vw] rounded-2xl border border-cyan-500/40 shadow-2xl px-4 py-3 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-2 font-semibold text-white">
+                  {deleteProgress.done ? (
+                    <span className="text-emerald-400">✓</span>
+                  ) : (
+                    <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin" />
+                  )}
+                  {deleteProgress.label}
+                </span>
+                <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                  {deleteProgress.current} / {deleteProgress.total} (
+                  {Math.min(
+                    100,
+                    Math.round((deleteProgress.current / Math.max(1, deleteProgress.total)) * 100)
+                  )}
+                  %)
+                </span>
+              </div>
+
+              <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-150 ${
+                    deleteProgress.done ? "bg-emerald-400" : "bg-cyan-400"
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round((deleteProgress.current / Math.max(1, deleteProgress.total)) * 100)
+                    )}%`,
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span className="truncate font-mono">
+                  {deleteProgress.done
+                    ? `成功 ${deleteProgress.succeeded} 项${
+                        deleteProgress.failed > 0 ? ` · 失败 ${deleteProgress.failed} 项` : ""
+                      }`
+                    : deleteProgress.current_name || deleteProgress.current_path}
+                </span>
+                <span className="font-mono text-emerald-300 shrink-0 tabular-nums">
+                  已释放 {formatBytes(deleteProgress.reclaimed_bytes)}
+                </span>
+              </div>
+            </div>
           )}
 
           {/* Toast */}

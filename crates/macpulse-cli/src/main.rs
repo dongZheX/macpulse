@@ -825,6 +825,7 @@ fn handle_startup(engine: &MacPulseEngine, orphans_only: bool, as_json: bool) ->
             "IDLE".bright_black()
         };
         let scope = match item.scope {
+            macpulse_core::startup::StartupScope::LoginItem => "login-app",
             macpulse_core::startup::StartupScope::UserAgent => "user",
             macpulse_core::startup::StartupScope::SystemAgent => "sys-agent",
             macpulse_core::startup::StartupScope::SystemDaemon => "daemon",
