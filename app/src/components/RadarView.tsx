@@ -32,6 +32,8 @@ export const RadarView: React.FC<RadarViewProps> = ({
   const [staleDays, setStaleDays] = useState<number>(14);
   const [onlyZombies, setOnlyZombies] = useState(false);
   const [trashing, setTrashing] = useState(false);
+  const [shreddingPaths, setShreddingPaths] = useState<Set<string>>(() => new Set());
+  const [vanishingPaths, setVanishingPaths] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<"size" | "stale" | "name" | "kind">("size");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
@@ -111,6 +113,8 @@ export const RadarView: React.FC<RadarViewProps> = ({
     const paths = visibleBuilds.filter((b) => buildSel.isSelected(b.path)).map((b) => b.path);
     if (paths.length === 0) return;
     setTrashing(true);
+    setShreddingPaths(new Set(paths));
+    const startedAt = performance.now();
     try {
       const results = await invoke<TrashItemResult[]>("trash_paths_cmd", {
         paths,
@@ -119,10 +123,34 @@ export const RadarView: React.FC<RadarViewProps> = ({
       const ok = results.filter((r) => r.success);
       const freed = ok.reduce((s, r) => s + r.reclaimed_bytes, 0);
       onToast(`已将 ${ok.length}/${results.length} 个构建目录移入废纸篓（释放 ${formatBytes(freed)}）`);
-      buildSel.clear();
+      if (ok.length > 0) {
+        const minWait = Math.max(0, 260 - (performance.now() - startedAt));
+        if (minWait > 0) await new Promise((r) => setTimeout(r, minWait));
+        const okSet = new Set(ok.map((r) => r.path));
+        setShreddingPaths(new Set());
+        setVanishingPaths(okSet);
+        await new Promise((r) => setTimeout(r, 440));
+        setData((prev) => {
+          if (!prev) return prev;
+          const nextBuilds = prev.zombie_builds.filter((b) => !okSet.has(b.path));
+          const zombies = nextBuilds.filter((b) => b.is_zombie);
+          return {
+            ...prev,
+            zombie_builds: nextBuilds,
+            total_builds_bytes: nextBuilds.reduce((s, b) => s + b.size_bytes, 0),
+            total_zombie_bytes: zombies.reduce((s, b) => s + b.size_bytes, 0),
+            zombie_count: zombies.length,
+          };
+        });
+        buildSel.setKeys(Array.from(okSet), false);
+        setVanishingPaths(new Set());
+      } else {
+        setShreddingPaths(new Set());
+      }
       onTrashChanged();
-      await runScan(staleDays);
     } catch (err) {
+      setShreddingPaths(new Set());
+      setVanishingPaths(new Set());
       onToast(String(err));
     } finally {
       setTrashing(false);
@@ -131,6 +159,8 @@ export const RadarView: React.FC<RadarViewProps> = ({
 
   const handleTrashAiModel = async (path: string, name: string) => {
     setTrashing(true);
+    setShreddingPaths(new Set([path]));
+    const startedAt = performance.now();
     try {
       const results = await invoke<TrashItemResult[]>("trash_paths_cmd", {
         paths: [path],
@@ -139,12 +169,29 @@ export const RadarView: React.FC<RadarViewProps> = ({
       const ok = results.find((r) => r.success);
       if (ok) {
         onToast(`已移入废纸篓：${name}（释放 ${formatBytes(ok.reclaimed_bytes)}）`);
+        const minWait = Math.max(0, 260 - (performance.now() - startedAt));
+        if (minWait > 0) await new Promise((r) => setTimeout(r, minWait));
+        setShreddingPaths(new Set());
+        setVanishingPaths(new Set([path]));
+        await new Promise((r) => setTimeout(r, 440));
+        setData((prev) => {
+          if (!prev) return prev;
+          const nextModels = prev.ai_models.filter((m) => m.path !== path);
+          return {
+            ...prev,
+            ai_models: nextModels,
+            total_ai_bytes: nextModels.reduce((s, m) => s + m.size_bytes, 0),
+          };
+        });
+        setVanishingPaths(new Set());
         onTrashChanged();
-        await runScan(staleDays);
       } else {
+        setShreddingPaths(new Set());
         onToast(`清理失败: ${results[0]?.error ?? "未知错误"}`);
       }
     } catch (err) {
+      setShreddingPaths(new Set());
+      setVanishingPaths(new Set());
       onToast(String(err));
     } finally {
       setTrashing(false);
@@ -225,7 +272,13 @@ export const RadarView: React.FC<RadarViewProps> = ({
             {data.ai_models.map((m) => (
               <div
                 key={m.id}
-                className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white/[0.025] border border-white/[0.06]"
+                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white/[0.025] border border-white/[0.06] ${
+                  vanishingPaths.has(m.path)
+                    ? "mp-shred-vanish"
+                    : shreddingPaths.has(m.path)
+                      ? "mp-shredding bg-amber-500/[0.10]"
+                      : ""
+                }`}
               >
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
@@ -367,6 +420,12 @@ export const RadarView: React.FC<RadarViewProps> = ({
                   onClick={(e) => buildSel.handleClick(idx, b.path, e)}
                   className={`px-3.5 py-2 flex items-center justify-between gap-3 transition cursor-pointer ${
                     checked ? "bg-cyan-500/[0.09]" : "hover:bg-white/[0.03]"
+                  } ${
+                    vanishingPaths.has(b.path)
+                      ? "mp-shred-vanish"
+                      : shreddingPaths.has(b.path)
+                        ? "mp-shredding bg-amber-500/[0.10] border-l-2 border-l-amber-400"
+                        : ""
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">

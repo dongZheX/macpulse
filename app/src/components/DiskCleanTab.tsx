@@ -179,6 +179,47 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
   const [diskLoading, setDiskLoading] = useState(false);
   const [navStack, setNavStack] = useState<DiskNode[]>([]);
 
+  // Live shredding / dissolve animation states (zero full-list rescan!)
+  const [shreddingPaths, setShreddingPaths] = useState<Set<string>>(() => new Set());
+  const [vanishingPaths, setVanishingPaths] = useState<Set<string>>(() => new Set());
+  const [shredPermanent, setShredPermanent] = useState(false);
+
+  const shredRowClass = (path: string) => {
+    if (vanishingPaths.has(path)) {
+      return shredPermanent ? "mp-shred-vanish mp-shred-vanish-perm" : "mp-shred-vanish";
+    }
+    if (shreddingPaths.has(path)) {
+      return shredPermanent
+        ? "mp-shredding mp-shredding-perm bg-rose-500/[0.12] border-l-2 border-l-rose-400"
+        : "mp-shredding bg-amber-500/[0.10] border-l-2 border-l-amber-400";
+    }
+    return "";
+  };
+
+  const renderShredBadge = (path: string) => {
+    if (vanishingPaths.has(path)) {
+      return (
+        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 shrink-0">
+          ✨ 已粉碎
+        </span>
+      );
+    }
+    if (shreddingPaths.has(path)) {
+      return (
+        <span
+          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border shrink-0 animate-pulse ${
+            shredPermanent
+              ? "bg-rose-500/20 text-rose-200 border-rose-500/40"
+              : "bg-amber-500/20 text-amber-200 border-amber-500/40"
+          }`}
+        >
+          {shredPermanent ? "✂️ 粉碎中..." : "🗑️ 清理中..."}
+        </span>
+      );
+    }
+    return null;
+  };
+
   // Per-table column sort states across all 5 DiskClean tables
   const [cleanSortKey, setCleanSortKey] = useState<"name" | "category" | "safety" | "stale" | "size">("size");
   const [cleanSortDir, setCleanSortDir] = useState<SortDir>("desc");
@@ -592,14 +633,150 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
     }
   };
 
-  const trashPathsHelper = async (
-    paths: string[],
-    onDone: () => Promise<void>,
-    permanent = false
-  ) => {
+  /** Surgically removes successfully cleaned paths across all local lists IN-PLACE (zero full rescan!). */
+  const pruneCleanedPathsInPlace = useCallback(
+    (reclaimedByPath: Map<string, number>) => {
+      if (reclaimedByPath.size === 0) return;
+      const deletedList = Array.from(reclaimedByPath.keys());
+      const isDeletedOrUnder = (candidate: string) =>
+        reclaimedByPath.has(candidate) ||
+        deletedList.some((dp) => candidate.startsWith(dp.endsWith("/") ? dp : `${dp}/`));
+
+      // 1) Cache Clean list + parent size deduction when a child inside an expanded cache dir was deleted
+      setCleanData((prev) => {
+        if (!prev) return prev;
+        const nextItems = prev.items
+          .filter((it) => !isDeletedOrUnder(it.path))
+          .map((it) => {
+            const prefix = it.path.endsWith("/") ? it.path : `${it.path}/`;
+            let childReclaimed = 0;
+            for (const [dp, bytes] of reclaimedByPath.entries()) {
+              if (dp.startsWith(prefix)) childReclaimed += bytes;
+            }
+            if (childReclaimed > 0) {
+              return { ...it, size_bytes: Math.max(0, it.size_bytes - childReclaimed) };
+            }
+            return it;
+          })
+          .filter((it) => it.size_bytes > 0);
+        const total_bytes = nextItems.reduce((s, i) => s + i.size_bytes, 0);
+        const total_safe_bytes = nextItems
+          .filter((i) => i.safe)
+          .reduce((s, i) => s + i.size_bytes, 0);
+        return { ...prev, items: nextItems, total_bytes, total_safe_bytes };
+      });
+
+      // 2) Expanded cache sub-items
+      setInspectedMap((prev) => {
+        let changed = false;
+        const next: Record<string, InspectedChild[]> = {};
+        for (const [parentPath, children] of Object.entries(prev)) {
+          if (isDeletedOrUnder(parentPath)) {
+            changed = true;
+            continue;
+          }
+          const filtered = children.filter((c) => !isDeletedOrUnder(c.path));
+          if (filtered.length !== children.length) changed = true;
+          next[parentPath] = filtered;
+        }
+        return changed ? next : prev;
+      });
+
+      // 3) Unified insights (File Types, Large Files, Tiny Dirs)
+      setInsights((prev) => {
+        if (!prev) return prev;
+        const nextLarge = prev.large_files.filter((f) => !isDeletedOrUnder(f.path));
+        const nextTiny = prev.fragmented_dirs.filter((d) => !isDeletedOrUnder(d.path));
+        const nextCats = prev.categories
+          .map((cat) => {
+            const kept = cat.files.filter((f) => !isDeletedOrUnder(f.path));
+            const removedCount = cat.files.length - kept.length;
+            if (removedCount === 0) return cat;
+            const removedBytes = cat.files
+              .filter((f) => isDeletedOrUnder(f.path))
+              .reduce((s, f) => s + f.size_bytes, 0);
+            return {
+              ...cat,
+              files: kept,
+              file_count: Math.max(0, cat.file_count - removedCount),
+              total_bytes: Math.max(0, cat.total_bytes - removedBytes),
+            };
+          })
+          .filter((cat) => cat.file_count > 0 || cat.files.length > 0);
+        const totalFreed = Array.from(reclaimedByPath.values()).reduce((s, b) => s + b, 0);
+        return {
+          ...prev,
+          total_bytes: Math.max(0, prev.total_bytes - totalFreed),
+          categories: nextCats,
+          large_files: nextLarge,
+          fragmented_dirs: nextTiny,
+        };
+      });
+
+      // 4) Duplicate files
+      setDupeData((prev) => {
+        if (!prev) return prev;
+        const nextGroups = prev.groups
+          .map((g) => {
+            const kept = g.files.filter((f) => !isDeletedOrUnder(f.path));
+            return {
+              ...g,
+              files: kept,
+              wasted_bytes: kept.length > 1 ? g.size_bytes * (kept.length - 1) : 0,
+            };
+          })
+          .filter((g) => g.files.length >= 2);
+        const total_wasted_bytes = nextGroups.reduce((s, g) => s + g.wasted_bytes, 0);
+        return { ...prev, groups: nextGroups, total_wasted_bytes };
+      });
+
+      // 5) Disk explorer tree
+      const pruneNode = (node: DiskNode): DiskNode => {
+        let removedBytes = 0;
+        let removedFiles = 0;
+        const nextChildren: DiskNode[] = [];
+        for (const ch of node.children) {
+          if (isDeletedOrUnder(ch.path)) {
+            removedBytes += ch.size_bytes;
+            removedFiles += ch.file_count;
+          } else {
+            const pruned = ch.children.length > 0 ? pruneNode(ch) : ch;
+            removedBytes += ch.size_bytes - pruned.size_bytes;
+            removedFiles += ch.file_count - pruned.file_count;
+            nextChildren.push(pruned);
+          }
+        }
+        return {
+          ...node,
+          size_bytes: Math.max(0, node.size_bytes - removedBytes),
+          file_count: Math.max(0, node.file_count - removedFiles),
+          children: nextChildren,
+        };
+      };
+      setDiskData((prev) => (prev ? { ...prev, root: pruneNode(prev.root) } : prev));
+      setNavStack((prev) => prev.map((n) => pruneNode(n)));
+
+      // 6) Clear only the removed paths from selection hooks
+      cleanSel.setKeys(deletedList, false);
+      typeSel.setKeys(deletedList, false);
+      largeSel.setKeys(deletedList, false);
+      tinySel.setKeys(deletedList, false);
+      setSelectedDupes((prev) => {
+        const next = { ...prev };
+        for (const p of deletedList) delete next[p];
+        return next;
+      });
+    },
+    [cleanSel.setKeys, typeSel.setKeys, largeSel.setKeys, tinySel.setKeys]
+  );
+
+  const trashPathsHelper = async (paths: string[], permanent = false) => {
     if (paths.length === 0) return;
     setTrashing(true);
     setConfirmKey(null);
+    setShredPermanent(permanent);
+    setShreddingPaths(new Set(paths));
+    const startedAt = performance.now();
     try {
       const results = await invoke<TrashItemResult[]>("trash_paths_cmd", {
         paths,
@@ -608,7 +785,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
       const ok = results.filter((r) => r.success);
       const freed = ok.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
       const failed = results.length - ok.length;
-      const verb = permanent ? "彻底清除并释放" : "移入废纸篓";
+      const verb = permanent ? "彻底粉碎并释放" : "移入废纸篓";
       if (failed === 0) {
         onToast(`已将 ${ok.length} 项${verb}（${formatBytes(freed)}）`);
       } else {
@@ -619,8 +796,34 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
           }`
         );
       }
-      await Promise.all([onDone(), refreshTrashSize()]);
+
+      if (ok.length > 0) {
+        const minShredMs = Math.max(0, 260 - (performance.now() - startedAt));
+        if (minShredMs > 0) {
+          await new Promise((r) => setTimeout(r, minShredMs));
+        }
+
+        const reclaimedMap = new Map<string, number>();
+        const okSet = new Set<string>();
+        for (const r of ok) {
+          reclaimedMap.set(r.path, r.reclaimed_bytes);
+          okSet.add(r.path);
+        }
+
+        setShreddingPaths(new Set());
+        setVanishingPaths(okSet);
+        await new Promise((r) => setTimeout(r, 440));
+
+        pruneCleanedPathsInPlace(reclaimedMap);
+        setVanishingPaths(new Set());
+      } else {
+        setShreddingPaths(new Set());
+      }
+
+      refreshTrashSize();
     } catch (err) {
+      setShreddingPaths(new Set());
+      setVanishingPaths(new Set());
       onToast(`清理失败: ${String(err)}`);
     } finally {
       setTrashing(false);
@@ -645,16 +848,12 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
     }
   };
 
-  const triggerPermanent = (
-    key: string,
-    paths: string[],
-    onDone: () => Promise<void>
-  ) => {
+  const triggerPermanent = (key: string, paths: string[]) => {
     if (confirmKey !== key) {
       setConfirmKey(key);
       return;
     }
-    trashPathsHelper(paths, onDone, true);
+    trashPathsHelper(paths, true);
   };
 
   // Explorer derived
@@ -698,18 +897,13 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
     );
   };
 
-  const renderDualCleanButtons = (
-    key: string,
-    paths: string[],
-    bytes: number,
-    onDone: () => Promise<void>
-  ) => {
+  const renderDualCleanButtons = (key: string, paths: string[], bytes: number) => {
     const isConfirming = confirmKey === key;
     const disabled = paths.length === 0 || trashing;
     return (
       <div className="flex items-center gap-1.5">
         <button
-          onClick={() => trashPathsHelper(paths, onDone, false)}
+          onClick={() => trashPathsHelper(paths, false)}
           disabled={disabled}
           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 transition cursor-pointer disabled:opacity-40"
         >
@@ -721,7 +915,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
           移入废纸篓{bytes > 0 ? ` (${formatBytes(bytes)})` : ""}
         </button>
         <button
-          onClick={() => triggerPermanent(key, paths, onDone)}
+          onClick={() => triggerPermanent(key, paths)}
           disabled={disabled}
           title="移出后直接彻底删除，立即释放硬盘空间（不可从废纸篓恢复）"
           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-40 ${
@@ -973,8 +1167,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
               {renderDualCleanButtons(
                 "clean_perm",
                 selectedCleanItems.map((i) => i.path),
-                selectedCleanBytes,
-                runCleanerScan
+                selectedCleanBytes
               )}
             </div>
           </div>
@@ -1049,7 +1242,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                   const safety = SAFETY_META[item.safety] ?? SAFETY_META.caution;
 
                   return (
-                    <div key={item.id}>
+                    <div key={item.id} className={shredRowClass(item.path)}>
                       <div
                         onMouseEnter={() => cleanSel.handlePaintEnter(idx)}
                         className={`grid grid-cols-[32px_24px_1fr_76px_82px_52px_92px_38px] items-center px-3.5 py-2.5 text-xs transition ${
@@ -1091,6 +1284,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                             <span className="font-medium text-slate-100 truncate">
                               {item.name}
                             </span>
+                            {renderShredBadge(item.path)}
                             <span className="text-[10px] text-slate-500 truncate hidden sm:inline">
                               · {item.hint}
                             </span>
@@ -1164,7 +1358,9 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                                 return (
                                   <div
                                     key={sub.path}
-                                    className="grid grid-cols-[1fr_78px_84px_66px] items-center px-3 py-1.5 text-[11px] hover:bg-white/[0.03]"
+                                    className={`grid grid-cols-[1fr_78px_84px_66px] items-center px-3 py-1.5 text-[11px] hover:bg-white/[0.03] ${shredRowClass(
+                                      sub.path
+                                    )}`}
                                   >
                                     <div className="min-w-0 pr-2">
                                       <div className="flex items-center gap-1.5 text-slate-200 font-medium truncate">
@@ -1174,6 +1370,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                                           <FileIcon className="w-3 h-3 text-slate-500 shrink-0" />
                                         )}
                                         <span className="truncate">{sub.name}</span>
+                                        {renderShredBadge(sub.path)}
                                         <span className="text-[10px] font-mono text-slate-500 shrink-0">
                                           ({sub.file_count} files)
                                         </span>
@@ -1202,18 +1399,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                                       </button>
                                       <button
                                         title={`单独将 ${sub.name} 移入废纸篓`}
-                                        onClick={() =>
-                                          trashPathsHelper([sub.path], async () => {
-                                            const updated = await invoke<InspectedChild[]>(
-                                              "inspect_dir_children_cmd",
-                                              { path: item.path, limit: 20 }
-                                            );
-                                            setInspectedMap((prev) => ({
-                                              ...prev,
-                                              [item.path]: updated,
-                                            }));
-                                          })
-                                        }
+                                        onClick={() => trashPathsHelper([sub.path], false)}
                                         className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
                                       >
                                         <Trash2 className="w-3 h-3" />
@@ -1343,8 +1529,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                         {renderDualCleanButtons(
                           "types_perm",
                           selectedTypeList.map((f) => f.path),
-                          selectedTypeBytes,
-                          () => runUnifiedInsights(insightsPath, insightsIncludeLib)
+                          selectedTypeBytes
                         )}
                       </div>
                     </div>
@@ -1398,7 +1583,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                               onMouseEnter={() => typeSel.handlePaintEnter(idx)}
                               className={`grid grid-cols-[32px_1fr_54px_92px_38px] items-center px-3.5 py-2 text-xs cursor-pointer transition ${
                                 checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.035]"
-                              }`}
+                              } ${shredRowClass(f.path)}`}
                             >
                               <div
                                 onMouseDown={(e) => typeSel.handlePaintStart(idx, f.path, e)}
@@ -1415,7 +1600,10 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                                 </span>
                               </div>
                               <div className="min-w-0 pr-3">
-                                <div className="text-slate-100 font-medium truncate">{f.name}</div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-slate-100 font-medium truncate">{f.name}</span>
+                                  {renderShredBadge(f.path)}
+                                </div>
                                 <div className="text-[10px] font-mono text-slate-500 truncate">
                                   {f.path}
                                 </div>
@@ -1532,8 +1720,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
               {renderDualCleanButtons(
                 "large_perm",
                 selectedLargeFiles.map((f) => f.path),
-                selectedLargeBytes,
-                () => runUnifiedInsights(insightsPath, insightsIncludeLib)
+                selectedLargeBytes
               )}
             </div>
           </div>
@@ -1600,7 +1787,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                       onMouseEnter={() => largeSel.handlePaintEnter(idx)}
                       className={`grid grid-cols-[36px_1fr_84px_64px_96px_40px] items-center px-3.5 py-2.5 text-xs transition cursor-pointer ${
                         checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.035]"
-                      }`}
+                      } ${shredRowClass(f.path)}`}
                     >
                       <div
                         onMouseDown={(e) => largeSel.handlePaintStart(idx, f.path, e)}
@@ -1617,7 +1804,10 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                         </span>
                       </div>
                       <div className="min-w-0 pr-3">
-                        <div className="font-medium text-slate-100 truncate">{f.name}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-slate-100 truncate">{f.name}</span>
+                          {renderShredBadge(f.path)}
+                        </div>
                         <div className="text-[10px] font-mono text-slate-500 truncate">
                           {f.path}
                         </div>
@@ -1701,8 +1891,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
               {renderDualCleanButtons(
                 "tiny_perm",
                 selectedTinyDirs.map((d) => d.path),
-                selectedTinyBytes,
-                () => runUnifiedInsights(insightsPath, insightsIncludeLib)
+                selectedTinyBytes
               )}
             </div>
           </div>
@@ -1778,7 +1967,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                       onMouseEnter={() => tinySel.handlePaintEnter(idx)}
                       className={`grid grid-cols-[34px_1fr_90px_76px_84px_52px_68px] items-center px-3.5 py-2.5 text-xs cursor-pointer transition ${
                         checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.035]"
-                      }`}
+                      } ${shredRowClass(d.path)}`}
                     >
                       <div
                         onMouseDown={(e) => tinySel.handlePaintStart(idx, d.path, e)}
@@ -1798,6 +1987,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                         <div className="font-medium text-slate-100 truncate flex items-center gap-1.5">
                           <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           <span className="truncate">{d.name}</span>
+                          {renderShredBadge(d.path)}
                         </div>
                         <div className="text-[10px] font-mono text-slate-500 truncate pl-5">
                           {d.path}
@@ -1828,11 +2018,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                         </button>
                         <button
                           title={`将 ${d.name} 移入废纸篓`}
-                          onClick={() =>
-                            trashPathsHelper([d.path], () =>
-                              runUnifiedInsights(insightsPath, insightsIncludeLib)
-                            )
-                          }
+                          onClick={() => trashPathsHelper([d.path], false)}
                           className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1896,8 +2082,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
               {renderDualCleanButtons(
                 "dupes_perm",
                 selectedDupeEntries.map((x) => x.path),
-                selectedDupeBytes,
-                () => runDupeScan(dupeMinMb)
+                selectedDupeBytes
               )}
             </div>
           </div>
@@ -1948,7 +2133,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                           }}
                           className={`grid grid-cols-[32px_58px_1fr_54px_38px] items-center px-3.5 py-2 text-xs cursor-pointer transition ${
                             checked ? "bg-cyan-500/[0.08]" : "hover:bg-white/[0.03]"
-                          }`}
+                          } ${shredRowClass(f.path)}`}
                         >
                           <div>
                             <span
@@ -1973,7 +2158,10 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                             </span>
                           </div>
                           <div className="min-w-0 pr-3">
-                            <div className="text-slate-100 font-medium truncate">{f.name}</div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-slate-100 font-medium truncate">{f.name}</span>
+                              {renderShredBadge(f.path)}
+                            </div>
                             <div className="text-[10px] font-mono text-slate-500 truncate">
                               {f.path}
                             </div>
@@ -2142,7 +2330,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                         onClick={() => child.is_dir && !isSynthetic && drillInto(child)}
                         className={`grid grid-cols-[1fr_110px_70px_86px_74px] items-center px-3.5 py-2 text-xs hover:bg-white/[0.035] transition ${
                           child.is_dir && !isSynthetic ? "cursor-pointer" : ""
-                        }`}
+                        } ${shredRowClass(child.path)}`}
                       >
                         <div className="flex items-center gap-2 min-w-0 pr-2">
                           {child.is_dir ? (
@@ -2151,6 +2339,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                             <FileIcon className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                           )}
                           <span className="truncate text-slate-200">{child.name}</span>
+                          {renderShredBadge(child.path)}
                         </div>
                         <div className="flex items-center gap-2 pr-2">
                           <div className="flex-1 h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
@@ -2184,9 +2373,7 @@ export const DiskCleanTab: React.FC<DiskCleanTabProps> = ({
                               </button>
                               <button
                                 title={`将 ${child.name} 移入废纸篓`}
-                                onClick={() =>
-                                  trashPathsHelper([child.path], () => runDiskScan(scanPath))
-                                }
+                                onClick={() => trashPathsHelper([child.path], false)}
                                 className="p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />

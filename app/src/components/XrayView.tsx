@@ -58,6 +58,8 @@ export const XrayView: React.FC<XrayViewProps> = ({
   const [data, setData] = useState<SystemDataXrayResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [shreddingPaths, setShreddingPaths] = useState<Set<string>>(() => new Set());
+  const [vanishingPaths, setVanishingPaths] = useState<Set<string>>(() => new Set());
   const [catFilter, setCatFilter] = useState<"all" | XrayCategory>("all");
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<"size" | "files" | "name" | "category">("size");
@@ -119,6 +121,8 @@ export const XrayView: React.FC<XrayViewProps> = ({
 
   const handleTrashItem = async (path: string, name: string) => {
     setBusyId(path);
+    setShreddingPaths(new Set([path]));
+    const startedAt = performance.now();
     try {
       const res = await invoke<TrashItemResult[]>("trash_paths_cmd", {
         paths: [path],
@@ -127,12 +131,35 @@ export const XrayView: React.FC<XrayViewProps> = ({
       const ok = res.find((r) => r.success);
       if (ok) {
         onToast(`已移入废纸篓：${name}（释放 ${formatBytes(ok.reclaimed_bytes)}）`);
+        const minWait = Math.max(0, 260 - (performance.now() - startedAt));
+        if (minWait > 0) await new Promise((r) => setTimeout(r, minWait));
+        setShreddingPaths(new Set());
+        setVanishingPaths(new Set([path]));
+        await new Promise((r) => setTimeout(r, 440));
+        setData((prev) => {
+          if (!prev) return prev;
+          const nextItems = prev.items.filter((i) => i.path !== path);
+          const sumCat = (cat: XrayCategory) =>
+            nextItems.filter((i) => i.category === cat).reduce((s, i) => s + i.size_bytes, 0);
+          return {
+            ...prev,
+            items: nextItems,
+            total_decoded_bytes: nextItems.reduce((s, i) => s + i.size_bytes, 0),
+            im_bytes: sumCat("im_container"),
+            dev_vm_bytes: sumCat("dev_vm"),
+            backup_system_bytes: sumCat("backup_system"),
+            container_bloat_bytes: sumCat("container_bloat"),
+          };
+        });
+        setVanishingPaths(new Set());
         onTrashChanged();
-        await runScan();
       } else {
+        setShreddingPaths(new Set());
         onToast(`移入废纸篓失败: ${res[0]?.error ?? "权限不足"}`);
       }
     } catch (err) {
+      setShreddingPaths(new Set());
+      setVanishingPaths(new Set());
       onToast(String(err));
     } finally {
       setBusyId(null);
@@ -368,7 +395,13 @@ export const XrayView: React.FC<XrayViewProps> = ({
               return (
                 <div
                   key={it.id}
-                  className="px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-white/[0.03] transition"
+                  className={`px-3.5 py-2.5 flex items-start justify-between gap-3 hover:bg-white/[0.03] transition ${
+                    vanishingPaths.has(it.path)
+                      ? "mp-shred-vanish"
+                      : shreddingPaths.has(it.path)
+                        ? "mp-shredding bg-amber-500/[0.10] border-l-2 border-l-amber-400"
+                        : ""
+                  }`}
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
