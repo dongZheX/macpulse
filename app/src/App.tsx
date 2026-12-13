@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -35,6 +35,7 @@ import { ToolboxTab } from "./components/ToolboxTab";
 import { OnboardingView } from "./components/OnboardingView";
 import { ThemePicker } from "./components/ThemePicker";
 import { MenuBarPicker } from "./components/MenuBarPicker";
+import { ToastBanner } from "./components/ToastBanner";
 import { ThemeId, applyTheme, loadSavedTheme } from "./themes";
 
 type TabId = "overview" | "processes" | "ports" | "disk" | "apps" | "toolbox";
@@ -110,7 +111,8 @@ export function App() {
 
   const [sleepGuard, setSleepGuard] = useState<SleepGuardStatus | null>(null);
   const [lidActive, setLidActive] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
+  const toastIdRef = useRef(0);
   const [deleteProgress, setDeleteProgress] = useState<DeleteProgressEvent | null>(null);
 
   // Global real-time deletion progress listener (covers Trash, Permanent Delete, Empty Trash, App Uninstall)
@@ -142,14 +144,13 @@ export function App() {
   }, []);
 
   const showToast = useCallback((msg: string) => {
-    setToast(msg);
+    toastIdRef.current += 1;
+    setToast({ id: toastIdRef.current, message: msg });
   }, []);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 2800);
-    return () => clearTimeout(t);
-  }, [toast]);
+  const clearToast = useCallback(() => {
+    setToast(null);
+  }, []);
 
   const fetchSystem = useCallback(async () => {
     try {
@@ -399,9 +400,11 @@ export function App() {
           onToast={showToast}
         />
         {toast && (
-          <div className="fixed bottom-4 right-5 z-50 px-3.5 py-2 rounded-xl bg-slate-900/95 border border-cyan-500/30 text-xs text-slate-100 shadow-lg backdrop-blur">
-            {toast}
-          </div>
+          <ToastBanner
+            key={toast.id}
+            message={toast.message}
+            onClose={clearToast}
+          />
         )}
       </>
     );
@@ -666,9 +669,11 @@ export function App() {
 
           {/* Toast */}
           {toast && (
-            <div className="fixed bottom-4 right-5 z-50 px-3.5 py-2 rounded-xl bg-slate-900/95 border border-cyan-500/30 text-xs text-slate-100 shadow-lg backdrop-blur">
-              {toast}
-            </div>
+            <ToastBanner
+              key={toast.id}
+              message={toast.message}
+              onClose={clearToast}
+            />
           )}
         </div>
       </main>

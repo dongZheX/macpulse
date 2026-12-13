@@ -25,6 +25,11 @@
   -webkit-app-region: no-drag;
 }
 
+.mp-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* Theme semantic shells */
 .mp-shell {
   background-color: var(--mp-bg);
@@ -155,6 +160,20 @@ html[data-theme="light"] .bg-black\/30 {
 html[data-theme="light"] .bg-slate-900\/95 {
   background-color: rgba(15, 23, 42, 0.92);
   color: #f8fafc;
+}
+html[data-theme="light"] .mp-toast,
+html[data-theme="light"] .mp-toast .text-slate-100,
+html[data-theme="light"] .mp-toast .text-slate-300 {
+  color: #f1f5f9;
+}
+html[data-theme="light"] .mp-toast .text-slate-400 {
+  color: #cbd5e1;
+}
+html[data-theme="light"] .mp-toast .text-rose-400 {
+  color: #fb7185;
+}
+html[data-theme="light"] .mp-toast .text-emerald-300 {
+  color: #6ee7b7;
 }
 html[data-theme="light"] .hover\:bg-white\/\[0\.03\]:hover,
 html[data-theme="light"] .hover\:bg-white\/\[0\.035\]:hover,
