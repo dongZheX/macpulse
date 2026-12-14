@@ -1,3 +1,4 @@
+mod app_icons;
 mod ice_bar;
 mod menubar_hide;
 mod native_tray;
@@ -936,6 +937,15 @@ async fn list_installed_apps_cmd() -> Result<InstalledAppsResult, String> {
 }
 
 #[tauri::command]
+async fn get_app_icons_cmd(
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    tauri::async_runtime::spawn_blocking(move || app_icons::get_app_icons_base64(&paths))
+        .await
+        .map_err(|e| format!("Failed to load app icons: {e}"))
+}
+
+#[tauri::command]
 async fn inspect_app_uninstall_cmd(app_path: String) -> Result<AppUninstallPlan, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let expanded = expand_tilde(&app_path);
@@ -1042,6 +1052,7 @@ pub fn run() {
             load_cached_insights_cmd,
             scan_disk_insights_cmd,
             list_installed_apps_cmd,
+            get_app_icons_cmd,
             inspect_app_uninstall_cmd,
             scan_orphaned_leftovers_cmd,
             uninstall_paths_cmd,
