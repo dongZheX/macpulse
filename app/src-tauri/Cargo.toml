@@ -21,7 +21,7 @@ serde_json = "1"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
-objc2-foundation = { version = "0.3", features = ["NSString", "NSUserDefaults", "NSFileManager", "NSGeometry", "NSArray", "NSURL", "NSObject"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSUserDefaults", "NSFileManager", "NSGeometry", "NSArray", "NSData", "NSDictionary", "NSURL", "NSObject"] }
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
@@ -32,6 +32,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSEvent",
     "NSFont",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
     "NSImageRep",
     "NSImageView",

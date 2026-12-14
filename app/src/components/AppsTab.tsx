@@ -45,6 +45,7 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
 
   // Installed apps state
   const [appsData, setAppsData] = useState<InstalledAppsResult | null>(null);
+  const [appIcons, setAppIcons] = useState<Record<string, string>>({});
   const [loadingList, setLoadingList] = useState(false);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<AppSort>("size");
@@ -288,6 +289,24 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
     loadApps();
   }, [loadApps]);
 
+  // Lazily fetch native macOS app icons (NSWorkspace.iconForFile:) once app list loads
+  useEffect(() => {
+    const apps = appsData?.apps;
+    if (!apps || apps.length === 0) return;
+    let cancelled = false;
+    const paths = apps.map((a) => a.path);
+    invoke<Record<string, string>>("get_app_icons_cmd", { paths })
+      .then((icons) => {
+        if (!cancelled && icons) {
+          setAppIcons((prev) => ({ ...prev, ...icons }));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [appsData]);
+
   useEffect(() => {
     if (mode === "orphans" && !orphans && !loadingOrphans) {
       loadOrphans();
@@ -326,18 +345,27 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
 
   const filteredApps = useMemo(() => {
     const q = filter.trim().toLowerCase();
+    const qCompact = q.replace(/\s+/g, "");
     let list = [...(appsData?.apps ?? [])];
     if (q) {
-      list = list.filter(
-        (a) =>
-          a.name.toLowerCase().includes(q) ||
-          (a.bundle_id?.toLowerCase().includes(q) ?? false) ||
-          a.arch.toLowerCase().includes(q)
-      );
+      list = list.filter((a) => {
+        const hay = [
+          a.name,
+          a.localized_name ?? "",
+          a.bundle_id ?? "",
+          a.path,
+          a.arch,
+        ]
+          .join(" ")
+          .toLowerCase();
+        return hay.includes(q) || hay.replace(/\s+/g, "").includes(qCompact);
+      });
     }
     const m = appSortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
-      if (sort === "name") return a.name.localeCompare(b.name) * m;
+      const aLabel = a.localized_name || a.name;
+      const bLabel = b.localized_name || b.name;
+      if (sort === "name") return aLabel.localeCompare(bLabel) * m;
       if (sort === "recent") {
         return ((a.modified_days_ago ?? 99999) - (b.modified_days_ago ?? 99999)) * m;
       }
@@ -458,10 +486,7 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
 
   const toggleAllPlanItems = () => {
     if (!plan) return;
-    const selectable = [
-      plan.app.path,
-      ...plan.leftovers.filter((l) => !l.requires_admin).map((l) => l.path),
-    ];
+    const selectable = [plan.app.path, ...plan.leftovers.map((l) => l.path)];
     const allChecked = selectable.every((p) => checkedPaths[p]);
     const next: Record<string, boolean> = {};
     for (const p of selectable) {
@@ -604,7 +629,7 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                   type="text"
                   value={filter}
                   onChange={(e) => setFilter(e.target.value)}
-                  placeholder="搜索应用名、Bundle ID、Intel..."
+                  placeholder="搜索中英文应用名、Bundle ID、路径..."
                   className="w-full pl-8 pr-2.5 py-1.5 text-xs rounded-lg bg-white/[0.04] border border-white/[0.08] text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500/50"
                 />
               </div>
@@ -637,29 +662,50 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
               <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
                 {filteredApps.map((app) => {
                   const isSelected = activeApp?.id === app.id;
+                  const iconSrc = appIcons[app.path];
+                  const primaryLabel = app.localized_name || app.name;
                   return (
                     <button
                       key={app.id}
                       onClick={() => inspectApp(app)}
-                      className={`w-full text-left px-3 py-2.5 flex items-center justify-between gap-2 transition cursor-pointer ${
+                      className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2.5 transition cursor-pointer ${
                         isSelected
                           ? "bg-cyan-500/[0.12] border-l-2 border-cyan-400"
                           : "hover:bg-white/[0.035]"
                       }`}
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-slate-100 truncate flex items-center gap-1.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="relative w-8 h-8 shrink-0 flex items-center justify-center">
+                          {iconSrc ? (
+                            <img
+                              src={iconSrc}
+                              alt=""
+                              draggable={false}
+                              className="w-8 h-8 rounded-lg object-contain drop-shadow-sm"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-white/[0.05] border border-white/[0.08] flex items-center justify-center">
+                              <Package className="w-4 h-4 text-slate-500" />
+                            </div>
+                          )}
                           {app.running && (
                             <span
                               title="正在运行"
-                              className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"
+                              className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#0e121a]"
                             />
                           )}
-                          <span className="truncate">{app.name}</span>
                         </div>
-                        <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5 flex items-center gap-1.5">
-                          <span>{app.arch === "Apple Silicon" ? "ARM" : app.arch}</span>
-                          {app.version && <span>· v{app.version}</span>}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-100 truncate flex items-center gap-1.5">
+                            <span className="truncate">{primaryLabel}</span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5 flex items-center gap-1.5">
+                            <span>{app.arch === "Apple Silicon" ? "ARM" : app.arch}</span>
+                            {app.version && <span>· v{app.version}</span>}
+                            {app.localized_name && app.localized_name !== app.name && (
+                              <span className="truncate opacity-75">· {app.name}</span>
+                            )}
+                          </div>
                         </div>
                       </div>
                       <span className="text-xs font-mono tabular-nums text-slate-300 shrink-0">
@@ -681,52 +727,66 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                   Geek + Pearcleaner 级深度卸载
                 </div>
                 <p className="text-xs text-slate-500 mt-1 max-w-md leading-relaxed">
-                  点击左侧任意软件，秒扫 17 处系统与用户残留路径（App Support、Caches、Preferences、Containers、LaunchAgents 等），支持「自动退出后彻底卸载」或「仅重置数据保留软件」。
+                  点击左侧任意软件，秒扫 35+ 处系统与用户残留路径（App Support 二级厂商目录、Caches、Preferences、Containers/UUID、Group Containers、LaunchDaemons、PKG 收据等），支持管理员一键深度卸载或仅重置数据。
                 </p>
               </div>
             ) : loadingPlan ? (
               <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-slate-400">
                 <Loader2 className="w-5 h-5 text-cyan-400 animate-spin" />
-                <span>正在深度扫描 {activeApp.name} 的 17 处残留路径...</span>
+                <span>正在深度扫描 {activeApp.localized_name || activeApp.name} 的 35+ 处残留路径...</span>
               </div>
             ) : plan ? (
               <>
                 <div className="p-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3 bg-white/[0.015]">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-base font-semibold text-white truncate">
-                        {plan.app.name}
-                      </h2>
-                      <span
-                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${archBadge(
-                          plan.app.arch
-                        )}`}
-                      >
-                        {plan.app.arch}
-                      </span>
-                      {plan.app.running && (
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
-                          运行中 ({plan.app.running_pids.length} 进程)
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-500 mt-1 flex items-center gap-2">
-                      <span className="truncate">
-                        {plan.app.bundle_id ?? plan.app.path}
-                      </span>
-                      {plan.app.bundle_id && (
-                        <button
-                          title="复制 Bundle ID"
-                          onClick={() => copyBundleId(plan.app.bundle_id!)}
-                          className="text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                  <div className="flex items-center gap-3 min-w-0">
+                    {appIcons[plan.app.path] ? (
+                      <img
+                        src={appIcons[plan.app.path]}
+                        alt=""
+                        draggable={false}
+                        className="w-11 h-11 rounded-xl object-contain shrink-0 drop-shadow"
+                      />
+                    ) : (
+                      <div className="w-11 h-11 rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center shrink-0">
+                        <Package className="w-5 h-5 text-slate-500" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-base font-semibold text-white truncate">
+                          {plan.app.localized_name || plan.app.name}
+                        </h2>
+                        <span
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${archBadge(
+                            plan.app.arch
+                          )}`}
                         >
-                          <Copy className="w-3 h-3" />
-                        </button>
-                      )}
-                      <span className="shrink-0">
-                        · {plan.leftovers.length} 处残留 · 共{" "}
-                        <span className="text-amber-200">{formatBytes(plan.total_size_bytes)}</span>
-                      </span>
+                          {plan.app.arch}
+                        </span>
+                        {plan.app.running && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/15 text-emerald-300 border-emerald-500/30">
+                            运行中 ({plan.app.running_pids.length} 进程)
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 mt-1 flex items-center gap-2">
+                        <span className="truncate">
+                          {plan.app.bundle_id ?? plan.app.path}
+                        </span>
+                        {plan.app.bundle_id && (
+                          <button
+                            title="复制 Bundle ID"
+                            onClick={() => copyBundleId(plan.app.bundle_id!)}
+                            className="text-slate-400 hover:text-cyan-300 cursor-pointer shrink-0"
+                          >
+                            <Copy className="w-3 h-3" />
+                          </button>
+                        )}
+                        <span className="shrink-0">
+                          · {plan.leftovers.length} 处残留 · 共{" "}
+                          <span className="text-amber-200">{formatBytes(plan.total_size_bytes)}</span>
+                        </span>
+                      </div>
                     </div>
                   </div>
 
@@ -810,10 +870,22 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                         {checkedPaths[plan.app.path] && <Check className="w-3 h-3 stroke-[3]" />}
                       </span>
                     </div>
-                    <div className="min-w-0 pr-3">
-                      <div className="font-semibold text-white truncate">{plan.app.name}.app</div>
-                      <div className="text-[10px] font-mono text-slate-500 truncate">
-                        {plan.app.path}
+                    <div className="min-w-0 pr-3 flex items-center gap-2">
+                      {appIcons[plan.app.path] && (
+                        <img
+                          src={appIcons[plan.app.path]}
+                          alt=""
+                          draggable={false}
+                          className="w-5 h-5 rounded object-contain shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white truncate">
+                          {plan.app.localized_name || plan.app.name}.app
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                          {plan.app.path}
+                        </div>
                       </div>
                     </div>
                     <div>
@@ -849,36 +921,49 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
                         <div
                           key={l.path}
                           onClick={() =>
-                            !l.requires_admin &&
                             setCheckedPaths((p) => ({ ...p, [l.path]: !p[l.path] }))
                           }
-                          className={`grid grid-cols-[34px_1fr_112px_92px_36px] items-center px-4 py-2.5 text-xs transition ${
-                            l.requires_admin
-                              ? "opacity-75"
-                              : checked
-                                ? "bg-amber-500/[0.06] cursor-pointer"
-                                : "hover:bg-white/[0.03] cursor-pointer"
+                          className={`grid grid-cols-[34px_1fr_112px_92px_36px] items-center px-4 py-2.5 text-xs transition cursor-pointer ${
+                            checked
+                              ? l.requires_admin
+                                ? "bg-rose-500/[0.07]"
+                                : "bg-amber-500/[0.06]"
+                              : "hover:bg-white/[0.03]"
                           }`}
                         >
                           <div>
-                            {l.requires_admin ? (
-                              <span title="系统级目录 /Library，请在 Finder 中手动确认清理">
-                                <ShieldAlert className="w-4 h-4 text-amber-400" />
-                              </span>
-                            ) : (
-                              <span
-                                className={`w-4 h-4 rounded flex items-center justify-center border ${
-                                  checked
-                                    ? "bg-cyan-500 border-cyan-400 text-slate-950"
+                            <span
+                              title={
+                                l.requires_admin
+                                  ? "系统级残留，勾选后卸载将拉起管理员授权（Touch ID / 密码）"
+                                  : undefined
+                              }
+                              className={`w-4 h-4 rounded flex items-center justify-center border ${
+                                checked
+                                  ? l.requires_admin
+                                    ? "bg-rose-500 border-rose-400 text-white"
+                                    : "bg-cyan-500 border-cyan-400 text-slate-950"
+                                  : l.requires_admin
+                                    ? "border-amber-400/45 bg-amber-500/[0.08]"
                                     : "border-white/20 bg-white/[0.03]"
-                                }`}
-                              >
-                                {checked && <Check className="w-3 h-3 stroke-[3]" />}
-                              </span>
-                            )}
+                              }`}
+                            >
+                              {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                            </span>
                           </div>
                           <div className="min-w-0 pr-3">
-                            <div className="text-slate-200 truncate">{l.name}</div>
+                            <div className="text-slate-200 truncate flex items-center gap-1.5">
+                              <span className="truncate">{l.name}</span>
+                              {l.requires_admin && (
+                                <span
+                                  title="系统级残留，移除时将请求管理员权限"
+                                  className="inline-flex items-center gap-0.5 text-[9px] font-mono px-1 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25 shrink-0"
+                                >
+                                  <ShieldAlert className="w-2.5 h-2.5" />
+                                  需密码
+                                </span>
+                              )}
+                            </div>
                             <div className="text-[10px] font-mono text-slate-500 truncate">
                               {l.path}
                             </div>

@@ -273,6 +273,7 @@ export interface DiskInsightsResult {
 export interface InstalledApp {
   id: string;
   name: string;
+  localized_name?: string | null;
   bundle_id: string | null;
   version: string | null;
   arch: string;
