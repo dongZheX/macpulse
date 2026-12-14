@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -785,7 +785,186 @@ fn validate_uninstall_target(raw: &str) -> Result<PathBuf, String> {
     ))
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_io_permission_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+}
+
+fn is_permission_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("code=513")
+        || lower.contains("code=-5000")
+        || lower.contains("afpaccessdenied")
+        || lower.contains("permission denied")
+        || lower.contains("don't have permission")
+        || lower.contains("don\u{2019}t have permission")
+        || lower.contains("operation not permitted")
+        || lower.contains("insufficient access privileges")
+        || lower.contains("eacces")
+        || lower.contains("eperm")
+        || lower.contains("os error 13")
+        || lower.contains("os error 1)")
+        || msg.contains("没有权限")
+        || msg.contains("权限不足")
+        || msg.contains("操作不被允许")
+        || msg.contains("管理员权限")
+}
+
+fn split_trash_filename(name: &str) -> (String, String) {
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot < name.len() - 1
+    {
+        (name[..dot].to_string(), name[dot..].to_string())
+    } else {
+        (name.to_string(), String::new())
+    }
+}
+
+struct PendingAdminUninstall {
+    result_idx: usize,
+    canonical: PathBuf,
+    size_bytes: u64,
+    fallback_error: String,
+}
+
+fn build_admin_uninstall_script(
+    items: &[PendingAdminUninstall],
+    permanent: bool,
+    trash_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> String {
+    let mut script = String::from("set -u\n");
+    if !permanent {
+        let qtrash = shell_single_quote(&trash_dir.to_string_lossy());
+        script.push_str(&format!(
+            "_mp_trash={qtrash}\n\
+             if [ ! -d \"$_mp_trash\" ]; then /bin/mkdir -p -- \"$_mp_trash\" && /usr/sbin/chown {uid}:{gid} \"$_mp_trash\" 2>/dev/null || true; fi\n"
+        ));
+    }
+
+    for item in items {
+        let idx = item.result_idx;
+        let qsrc = shell_single_quote(&item.canonical.to_string_lossy());
+        if permanent {
+            script.push_str(&format!(
+                "_mp_src={qsrc}\n\
+                 _mp_err=$( {{\n\
+                   if [ ! -L \"$_mp_src\" ]; then /usr/bin/chflags -R nouchg \"$_mp_src\" 2>/dev/null || true; fi\n\
+                   if [ -L \"$_mp_src\" ]; then /bin/rm -f -- \"$_mp_src\"; else /bin/rm -rf -- \"$_mp_src\"; fi\n\
+                 }} 2>&1 )\n\
+                 _mp_rc=$?\n\
+                 if [ $_mp_rc -eq 0 ] && [ ! -e \"$_mp_src\" ] && [ ! -L \"$_mp_src\" ]; then\n\
+                   printf 'MACPULSE_OK:%d\\n' {idx}\n\
+                 else\n\
+                   printf 'MACPULSE_ERR:%d:%s\\n' {idx} \"$(printf '%s' \"$_mp_err\" | /usr/bin/tr '\\r\\n' '  ')\"\n\
+                 fi\n"
+            ));
+        } else {
+            let base = item
+                .canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("item-{idx}"));
+            let (stem, ext) = split_trash_filename(&base);
+            let qbase = shell_single_quote(&base);
+            let qstem = shell_single_quote(&stem);
+            let qext = shell_single_quote(&ext);
+            script.push_str(&format!(
+                "_mp_src={qsrc}\n\
+                 _mp_base={qbase}\n\
+                 _mp_stem={qstem}\n\
+                 _mp_ext={qext}\n\
+                 _mp_err=$( {{\n\
+                   _mp_dest=\"$_mp_trash/$_mp_base\"\n\
+                   if [ -e \"$_mp_dest\" ] || [ -L \"$_mp_dest\" ]; then\n\
+                     _mp_n=1\n\
+                     while [ -e \"$_mp_trash/$_mp_stem $_mp_n$_mp_ext\" ] || [ -L \"$_mp_trash/$_mp_stem $_mp_n$_mp_ext\" ]; do\n\
+                       _mp_n=$((_mp_n + 1))\n\
+                     done\n\
+                     _mp_dest=\"$_mp_trash/$_mp_stem $_mp_n$_mp_ext\"\n\
+                   fi\n\
+                   if [ ! -L \"$_mp_src\" ]; then /usr/bin/chflags -R nouchg \"$_mp_src\" 2>/dev/null || true; fi\n\
+                   if /bin/mv -f -- \"$_mp_src\" \"$_mp_dest\"; then\n\
+                     if [ -L \"$_mp_dest\" ]; then\n\
+                       /usr/sbin/chown -h {uid}:{gid} \"$_mp_dest\" 2>/dev/null || true\n\
+                     else\n\
+                       /usr/sbin/chown -Rh {uid}:{gid} \"$_mp_dest\" 2>/dev/null || true\n\
+                     fi\n\
+                   else\n\
+                     /usr/bin/trash -s \"$_mp_src\"\n\
+                   fi\n\
+                 }} 2>&1 )\n\
+                 _mp_rc=$?\n\
+                 if [ $_mp_rc -eq 0 ] && [ ! -e \"$_mp_src\" ] && [ ! -L \"$_mp_src\" ]; then\n\
+                   printf 'MACPULSE_OK:%d\\n' {idx}\n\
+                 else\n\
+                   printf 'MACPULSE_ERR:%d:%s\\n' {idx} \"$(printf '%s' \"$_mp_err\" | /usr/bin/tr '\\r\\n' '  ')\"\n\
+                 fi\n"
+            ));
+        }
+    }
+
+    script
+}
+
+fn parse_admin_uninstall_output(stdout: &str) -> HashMap<usize, Result<(), String>> {
+    let mut map = HashMap::new();
+    for line in stdout.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("MACPULSE_OK:") {
+            if let Ok(idx) = rest.trim().parse::<usize>() {
+                map.insert(idx, Ok(()));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("MACPULSE_ERR:")
+            && let Some((idx_str, err_msg)) = rest.split_once(':')
+            && let Ok(idx) = idx_str.trim().parse::<usize>()
+        {
+            map.insert(idx, Err(err_msg.trim().to_string()));
+        }
+    }
+    map
+}
+
+fn run_admin_shell_capture(shell_cmd: &str) -> Result<String, String> {
+    let out = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "do shell script (item 1 of argv) with administrator privileges without altering line endings",
+            "-e",
+            "end run",
+            "--",
+            shell_cmd,
+        ])
+        .output()
+        .map_err(|e| format!("无法拉起 macOS 管理员授权框: {e}"))?;
+
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+            Err("已取消管理员授权（卸载受保护的应用或文件需要管理员权限）".to_string())
+        } else {
+            Err(if stderr.is_empty() {
+                "管理员卸载命令执行失败".to_string()
+            } else {
+                stderr
+            })
+        }
+    }
+}
+
 /// Uninstall paths with live per-item progress reporting.
+/// Automatically falls back to a single native macOS administrator authorization prompt
+/// (Touch ID / password) when uninstalling root-owned or permission-protected `.app` bundles.
 pub fn uninstall_paths_with_progress<F>(
     paths: &[String],
     quit_pids: &[u32],
@@ -806,6 +985,7 @@ where
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut results = Vec::with_capacity(total);
+    let mut pending_admin: Vec<PendingAdminUninstall> = Vec::new();
     let action_label = if permanent {
         "正在彻底卸载并删除"
     } else {
@@ -830,6 +1010,7 @@ where
             done: false,
         });
 
+        let mut queued_for_admin = false;
         let res_item = match validate_uninstall_target(raw) {
             Err(e) => UninstallItemResult {
                 path: raw.clone(),
@@ -860,12 +1041,24 @@ where
                             success: true,
                             error: None,
                         },
-                        Err(e) => UninstallItemResult {
-                            path: raw.clone(),
-                            reclaimed_bytes: 0,
-                            success: false,
-                            error: Some(e.to_string()),
-                        },
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            if is_io_permission_error(&e) || is_permission_error(&err_str) {
+                                queued_for_admin = true;
+                                pending_admin.push(PendingAdminUninstall {
+                                    result_idx: idx,
+                                    canonical,
+                                    size_bytes: sz,
+                                    fallback_error: err_str.clone(),
+                                });
+                            }
+                            UninstallItemResult {
+                                path: raw.clone(),
+                                reclaimed_bytes: 0,
+                                success: false,
+                                error: Some(err_str),
+                            }
+                        }
                     }
                 } else {
                     match Command::new("/usr/bin/trash").arg(&canonical).output() {
@@ -877,15 +1070,25 @@ where
                         },
                         Ok(out) => {
                             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let err_msg = if stderr.is_empty() {
+                                "需要管理员权限或应用正在运行中".to_string()
+                            } else {
+                                stderr
+                            };
+                            if is_permission_error(&err_msg) {
+                                queued_for_admin = true;
+                                pending_admin.push(PendingAdminUninstall {
+                                    result_idx: idx,
+                                    canonical,
+                                    size_bytes: sz,
+                                    fallback_error: err_msg.clone(),
+                                });
+                            }
                             UninstallItemResult {
                                 path: raw.clone(),
                                 reclaimed_bytes: 0,
                                 success: false,
-                                error: Some(if stderr.is_empty() {
-                                    "需要管理员权限或应用正在运行中".to_string()
-                                } else {
-                                    stderr
-                                }),
+                                error: Some(err_msg),
                             }
                         }
                         Err(e) => UninstallItemResult {
@@ -902,10 +1105,95 @@ where
         if res_item.success {
             succeeded += 1;
             reclaimed_total = reclaimed_total.saturating_add(res_item.reclaimed_bytes);
-        } else {
+        } else if !queued_for_admin {
             failed += 1;
         }
         results.push(res_item);
+    }
+
+    if !pending_admin.is_empty() {
+        let first_name = pending_admin[0]
+            .canonical
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let display_name = if pending_admin.len() == 1 {
+            first_name
+        } else {
+            format!("{first_name} 等 {} 项", pending_admin.len())
+        };
+        on_progress(DeleteProgressEvent {
+            label: "正在请求管理员权限...".to_string(),
+            current: total,
+            total,
+            current_name: display_name,
+            current_path: pending_admin[0].canonical.to_string_lossy().into_owned(),
+            reclaimed_bytes: reclaimed_total,
+            succeeded,
+            failed,
+            done: false,
+        });
+
+        let trash_dir = home_dir().join(".Trash");
+        // SAFETY: `libc::getuid` / `libc::getgid` are always safe on POSIX.
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let script = build_admin_uninstall_script(&pending_admin, permanent, &trash_dir, uid, gid);
+
+        match run_admin_shell_capture(&script) {
+            Ok(stdout) => {
+                let parsed = parse_admin_uninstall_output(&stdout);
+                for item in pending_admin {
+                    let gone = fs::symlink_metadata(&item.canonical)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+                    match parsed.get(&item.result_idx) {
+                        Some(Ok(())) if gone => {
+                            let r = &mut results[item.result_idx];
+                            r.success = true;
+                            r.reclaimed_bytes = item.size_bytes;
+                            r.error = None;
+                            succeeded += 1;
+                            reclaimed_total = reclaimed_total.saturating_add(item.size_bytes);
+                        }
+                        Some(Err(err)) => {
+                            let r = &mut results[item.result_idx];
+                            r.success = false;
+                            r.reclaimed_bytes = 0;
+                            r.error = Some(if err.is_empty() {
+                                item.fallback_error
+                            } else {
+                                err.clone()
+                            });
+                            failed += 1;
+                        }
+                        _ if gone => {
+                            let r = &mut results[item.result_idx];
+                            r.success = true;
+                            r.reclaimed_bytes = item.size_bytes;
+                            r.error = None;
+                            succeeded += 1;
+                            reclaimed_total = reclaimed_total.saturating_add(item.size_bytes);
+                        }
+                        _ => {
+                            let r = &mut results[item.result_idx];
+                            r.success = false;
+                            r.reclaimed_bytes = 0;
+                            r.error = Some(item.fallback_error);
+                            failed += 1;
+                        }
+                    }
+                }
+            }
+            Err(admin_err) => {
+                for item in pending_admin {
+                    let r = &mut results[item.result_idx];
+                    r.success = false;
+                    r.reclaimed_bytes = 0;
+                    r.error = Some(admin_err.clone());
+                    failed += 1;
+                }
+            }
+        }
     }
 
     on_progress(DeleteProgressEvent {
@@ -995,5 +1283,124 @@ mod tests {
         assert!(!entry_matches_app("Mail", "Mail", "Mail", None));
         assert!(is_uuid_name("C7FF0B62-BCD3-4D68-AF95-CB19EAAF1234"));
         assert!(!is_uuid_name("com.tencent.xinWeChat"));
+    }
+
+    #[test]
+    fn detects_macos_trash_and_io_permission_errors() {
+        let trash_err = r#"2026-12-13 18:55:09.570 trash[28593:101170197] # Error attempting to move /Applications/CCleaner.app to the trash folder, Error Domain=NSCocoaErrorDomain Code=513 "“CCleaner” couldn’t be moved to the trash because you don’t have permission to access it." UserInfo={NSURL=file:///Applications/CCleaner.app, NSUserStringVariant=Trash, NSUnderlyingError=0x600001c1c720 {Error Domain=NSOSStatusErrorDomain Code=-5000 "afpAccessDenied: Insufficient access privileges for operation"}}"#;
+        assert!(is_permission_error(trash_err));
+        assert!(is_permission_error("Operation not permitted (os error 1)"));
+        assert!(is_permission_error("Permission denied (os error 13)"));
+        assert!(is_permission_error("需要管理员权限或应用正在运行中"));
+        assert!(!is_permission_error(
+            "Error Domain=NSCocoaErrorDomain Code=4 \"The file doesn’t exist.\""
+        ));
+
+        let perm_io = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let not_found_io = io::Error::new(io::ErrorKind::NotFound, "missing");
+        assert!(is_io_permission_error(&perm_io));
+        assert!(!is_io_permission_error(&not_found_io));
+    }
+
+    #[test]
+    fn splits_trash_filenames_safely() {
+        assert_eq!(
+            split_trash_filename("CCleaner.app"),
+            ("CCleaner".to_string(), ".app".to_string())
+        );
+        assert_eq!(
+            split_trash_filename("com.foo.bar.plist"),
+            ("com.foo.bar".to_string(), ".plist".to_string())
+        );
+        assert_eq!(
+            split_trash_filename("My App"),
+            ("My App".to_string(), String::new())
+        );
+        assert_eq!(
+            split_trash_filename(".hidden"),
+            (".hidden".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn executes_admin_uninstall_script_for_trash_and_permanent() {
+        let unique = format!(
+            "macpulse-admin-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let trash_dir = root.join("Trash");
+        let app_dir = root.join("My 'App' $1.app");
+        let collision_dir = trash_dir.join("My 'App' $1.app");
+        let perm_dir = root.join("Permanent 'Target'.app");
+        let sym_target = root.join("keep_me");
+        let sym_link = root.join("Link.app");
+
+        fs::create_dir_all(app_dir.join("Contents")).unwrap();
+        fs::write(app_dir.join("Contents/Info.plist"), "plist").unwrap();
+        fs::create_dir_all(&collision_dir).unwrap();
+        fs::create_dir_all(perm_dir.join("Contents")).unwrap();
+        fs::create_dir_all(&sym_target).unwrap();
+        std::os::unix::fs::symlink(&sym_target, &sym_link).unwrap();
+
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+
+        // 1) Trash mode with existing collision + special characters + symlink
+        let trash_items = vec![
+            PendingAdminUninstall {
+                result_idx: 0,
+                canonical: app_dir.clone(),
+                size_bytes: 123,
+                fallback_error: "perm".to_string(),
+            },
+            PendingAdminUninstall {
+                result_idx: 2,
+                canonical: sym_link.clone(),
+                size_bytes: 0,
+                fallback_error: "perm".to_string(),
+            },
+        ];
+        let trash_script =
+            build_admin_uninstall_script(&trash_items, false, &trash_dir, uid, gid);
+        let out = Command::new("/bin/sh")
+            .args(["-c", &trash_script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "trash script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_admin_uninstall_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(parsed.get(&0), Some(&Ok(())));
+        assert_eq!(parsed.get(&2), Some(&Ok(())));
+        assert!(!app_dir.exists());
+        assert!(trash_dir.join("My 'App' $1 1.app/Contents/Info.plist").exists());
+        assert!(fs::symlink_metadata(&sym_link).is_err());
+        assert!(sym_target.exists(), "symlink target must not be deleted");
+
+        // 2) Permanent delete mode
+        let perm_items = vec![PendingAdminUninstall {
+            result_idx: 1,
+            canonical: perm_dir.clone(),
+            size_bytes: 456,
+            fallback_error: "perm".to_string(),
+        }];
+        let perm_script = build_admin_uninstall_script(&perm_items, true, &trash_dir, uid, gid);
+        let out2 = Command::new("/bin/sh")
+            .args(["-c", &perm_script])
+            .output()
+            .unwrap();
+        assert!(out2.status.success());
+        let parsed2 = parse_admin_uninstall_output(&String::from_utf8_lossy(&out2.stdout));
+        assert_eq!(parsed2.get(&1), Some(&Ok(())));
+        assert!(!perm_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

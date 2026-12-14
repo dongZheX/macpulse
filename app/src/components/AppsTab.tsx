@@ -436,8 +436,18 @@ export const AppsTab: React.FC<AppsTabProps> = ({ onRevealPath, onToast }) => {
       });
       const ok = results.filter((r) => r.success);
       const freed = ok.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
+      const failed = results.length - ok.length;
       const verb = permanent ? "彻底清除并释放" : "移入废纸篓";
-      onToast(`已将 ${ok.length} 处孤儿残留${verb}（${formatBytes(freed)}）`);
+      if (failed === 0) {
+        onToast(`已将 ${ok.length} 处孤儿残留${verb}（${formatBytes(freed)}）`);
+      } else {
+        const firstErr = results.find((r) => !r.success)?.error;
+        onToast(
+          `已将 ${ok.length}/${results.length} 处孤儿残留${verb}（${formatBytes(freed)}）${
+            firstErr ? ` · ${firstErr}` : ""
+          }`
+        );
+      }
       await loadOrphans();
     } catch (err) {
       onToast(`清理孤儿残留失败: ${String(err)}`);
